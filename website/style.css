@@ -1,0 +1,337 @@
+/* MediaWiki Monobook-style stylesheet (circa 2006) */
+
+body {
+    background-color: #f6f6f6;
+    color: #000000;
+    font-family: sans-serif;
+    font-size: 13px;
+    margin: 0;
+    padding: 0;
+}
+
+a {
+    color: #002bb8;
+    text-decoration: none;
+}
+
+a:hover {
+    text-decoration: underline;
+}
+
+a:visited {
+    color: #5a3696;
+}
+
+/* global layout wrapper */
+#global-wrapper {
+    position: relative;
+    width: 100%;
+}
+
+/* main content column on the right of the sidebar */
+#column-content {
+    float: right;
+    width: 100%;
+    margin: 0 0 .6em -160px;
+}
+
+#content {
+    margin: 2.8em 0 0 160px;
+    padding: 1em 1.5em 1.5em 1.5em;
+    background: #ffffff;
+    border: 1px solid #aaaaaa;
+    border-right: none;
+    line-height: 1.5em;
+    position: relative;
+    z-index: 2;
+}
+
+/* top tabs/actions menu */
+#p-cactions {
+    position: absolute;
+    top: -23px;
+    left: 175px;
+    margin: 0;
+    padding: 0;
+    z-index: 3;
+}
+
+#p-cactions ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+
+#p-cactions li {
+    display: inline;
+    border: 1px solid #aaaaaa;
+    border-bottom: none;
+    background-color: #eaeaea;
+    margin-right: 0.3em;
+    padding: 0 0.8em 0.2em 0.8em;
+    font-size: 11.5px;
+}
+
+#p-cactions li.selected {
+    background-color: #ffffff;
+    border-bottom: 1px solid #ffffff;
+    font-weight: bold;
+    padding-bottom: 0.3em;
+}
+
+#p-cactions a {
+    color: #002bb8;
+    text-decoration: none;
+}
+
+#p-cactions a:hover {
+    text-decoration: none;
+}
+
+/* content typography */
+h1.firstHeading {
+    font-family: "Times New Roman", serif;
+    font-size: 188%;
+    font-weight: normal;
+    padding-bottom: 0.1em;
+    border-bottom: 1px solid #aaaaaa;
+    margin-top: 0;
+    margin-bottom: 0.5em;
+}
+
+#bodyContent h3 {
+    font-size: 132%;
+    font-weight: bold;
+    margin: 1.2em 0 0.4em 0;
+    border-bottom: 1px solid #dddddd;
+    padding-bottom: 0.1em;
+}
+
+#bodyContent p {
+    margin: 0.4em 0 0.8em 0;
+}
+
+/* left column sidebar */
+#column-one {
+    float: left;
+    width: 155px;
+    padding-top: 1.5em;
+    padding-left: 5px;
+    position: relative;
+    z-index: 1;
+}
+
+/* logo area */
+#p-logo {
+    height: 100px;
+    width: 155px;
+    text-align: center;
+    margin-bottom: 1em;
+}
+
+#logo-link {
+    display: block;
+    height: 100%;
+    width: 100%;
+    font-family: "Georgia", serif;
+    font-size: 20px;
+    font-weight: bold;
+    color: #333333;
+    padding-top: 30px;
+    text-decoration: none;
+    border-bottom: 1px solid #aaaaaa;
+}
+
+/* portlets (sidebar boxes) */
+.portlet {
+    margin-bottom: 1em;
+    width: 155px;
+    float: left;
+    clear: both;
+}
+
+.portlet h5 {
+    font-size: 95%;
+    font-weight: normal;
+    color: #4d4d4d;
+    margin: 0 0 0.2em 0.5em;
+    text-transform: uppercase;
+}
+
+.p-body {
+    background-color: #ffffff;
+    border: 1px solid #aaaaaa;
+    padding: 0.5em 0.8em;
+    font-size: 95%;
+}
+
+.p-body ul {
+    list-style-type: square;
+    margin: 0 0 0 1.2em;
+    padding: 0;
+}
+
+.p-body li {
+    margin-bottom: 0.3em;
+}
+
+/* search portlet specific styling */
+#searchform {
+    margin: 0;
+    padding: 0;
+}
+
+#wiki-search-input {
+    width: 100%;
+    font-size: 95%;
+    margin-bottom: 0.4em;
+    border: 1px solid #aaaaaa;
+}
+
+.search-buttons {
+    display: flex;
+    justify-content: space-between;
+    gap: 2px;
+}
+
+.searchButton {
+    font-size: 95%;
+    padding: 0.1em 0.4em;
+    cursor: pointer;
+    background: #eaeaea;
+    border: 1px solid #aaaaaa;
+}
+
+/* table of contents */
+#toc {
+    display: table;
+    background-color: #f9f9f9;
+    border: 1px solid #aaaaaa;
+    padding: 0.6em;
+    font-size: 95%;
+    margin: 1em 0;
+}
+
+#toctitle {
+    text-align: center;
+    font-weight: bold;
+    margin-bottom: 0.5em;
+}
+
+.toc-number {
+    color: #555555;
+    margin-right: 0.4em;
+}
+
+/* status badge in toolbox */
+#kernel-status-badge {
+    font-size: 90%;
+    color: #2b772b;
+    font-weight: bold;
+}
+
+/* visual content boxes */
+.highlight-box {
+    background-color: #f9f9f9;
+    border: 1px solid #aaaaaa;
+    padding: 0.8em 1em;
+    margin: 1em 0;
+}
+
+/* code blocks */
+pre {
+    background-color: #f9f9f9;
+    border: 1px dashed #2f6fab;
+    color: #000000;
+    line-height: 1.1em;
+    padding: 1em;
+    margin: 1em 0;
+    white-space: pre-wrap;
+}
+
+code {
+    font-family: monospace;
+}
+
+/* architecture table grid (replaces modern grid) */
+.arch-table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 1em 0;
+    border: 1px solid #aaaaaa;
+}
+
+.arch-table th {
+    background: #efefef;
+    border: 1px solid #aaaaaa;
+    padding: 0.4em;
+    font-weight: bold;
+    text-align: left;
+}
+
+.arch-table td {
+    border: 1px solid #aaaaaa;
+    padding: 0.5em;
+}
+
+/* footer styles */
+#footer {
+    background-color: #ffffff;
+    border-top: 1px solid #aaaaaa;
+    padding: 1.5em;
+    margin-top: 2em;
+    text-align: center;
+    font-size: 90%;
+    clear: both;
+}
+
+#footer ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+
+#footer li {
+    display: inline;
+    margin: 0 0.8em;
+}
+
+.visualClear {
+    clear: both;
+}
+
+/* console styles (classic look) */
+.terminal-wrapper {
+    background: #000000;
+    border: 2px solid #555555;
+    margin: 1em 0;
+}
+
+.terminal-header {
+    background: #333333;
+    color: #ffffff;
+    padding: 0.3em 0.8em;
+    font-size: 85%;
+    font-family: monospace;
+    border-bottom: 1px solid #555555;
+}
+
+.terminal-body {
+    padding: 0.8em;
+    font-family: monospace;
+    font-size: 90%;
+    height: 300px;
+    overflow-y: auto;
+    color: #00ff00;
+    background: #000000;
+}
+
+.terminal-input {
+    background: none;
+    border: none;
+    outline: none;
+    color: #ffffff;
+    font-family: monospace;
+    font-size: 90%;
+    width: 80%;
+}

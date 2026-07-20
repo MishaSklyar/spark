@@ -1,0 +1,35 @@
+KERNEL_ELF = kernel.elf
+KERNEL32_ELF = kernel32.elf
+BOOT_OBJ = boot.o
+RUST_LIB = target/debug/libkernel.a
+DISK_IMG = disk.img
+
+.PHONY: all clean run
+
+all: $(KERNEL32_ELF) $(DISK_IMG)
+
+$(BOOT_OBJ): boot.S
+	gcc -c boot.S -o $(BOOT_OBJ) -m64
+
+$(RUST_LIB): src/lib.rs src/serial.rs src/mem.rs src/gdt.rs src/idt.rs src/pic.rs src/syscall.rs src/memory.rs src/process.rs src/ide.rs src/ext4.rs src/vfs.rs src/elf.rs Cargo.toml .cargo/config.toml
+	cargo build
+
+$(KERNEL_ELF): $(BOOT_OBJ) $(RUST_LIB) linker.ld
+	ld -n -T linker.ld -o $(KERNEL_ELF) $(BOOT_OBJ) $(RUST_LIB)
+
+$(KERNEL32_ELF): $(KERNEL_ELF)
+	objcopy -I elf64-x86-64 -O elf32-i386 $(KERNEL_ELF) $(KERNEL32_ELF)
+
+$(DISK_IMG):
+	dd if=/dev/zero of=$(DISK_IMG) bs=1M count=64
+	mke2fs -t ext4 -d alpine_root -F $(DISK_IMG) 64M
+
+run: $(KERNEL32_ELF) $(DISK_IMG)
+	LD_LIBRARY_PATH=lib qemu-system-x86_64 -cpu max -kernel $(KERNEL32_ELF) -drive file=$(DISK_IMG),format=raw,media=disk -display sdl -serial stdio
+
+run-serial: $(KERNEL32_ELF) $(DISK_IMG)
+	LD_LIBRARY_PATH=lib qemu-system-x86_64 -cpu max -kernel $(KERNEL32_ELF) -drive file=$(DISK_IMG),format=raw,media=disk -nographic
+
+clean:
+	cargo clean
+	rm -f $(BOOT_OBJ) $(KERNEL_ELF) $(KERNEL32_ELF) $(DISK_IMG) userspace/init userspace/sh userspace/hello

@@ -1,0 +1,2 @@
+::sysinit:/bin/busybox echo "Booting monolithic kernel..."
+::respawn:-/bin/sh

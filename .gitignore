@@ -1,0 +1,20 @@
+/target
+/.cargo
+
+# Build artifacts - regenerated via `cargo build && make`
+kernel.elf
+kernel32.elf
+boot.o
+disk.img
+
+# Alpine rootfs - large, fetched/extracted separately, not source
+alpine-minirootfs.tar.gz
+alpine_root/
+
+# Compiled userspace binaries - rebuild from userspace/*.c via the musl
+# cross toolchain, not source
+userspace/init
+userspace/busybox
+
+# Unrelated host runtime lib (LD_LIBRARY_PATH shim for local qemu launches)
+/lib/
