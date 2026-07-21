@@ -1,0 +1,330 @@
+#-
+# Copyright (c) 1992, 1993
+#	The Regents of the University of California.  All rights reserved.
+#
+# Redistribution and use in source and binary forms, with or without
+# modification, are permitted provided that the following conditions
+# are met:
+# 1. Redistributions of source code must retain the above copyright
+#    notice, this list of conditions and the following disclaimer.
+# 2. Redistributions in binary form must reproduce the above copyright
+#    notice, this list of conditions and the following disclaimer in the
+#    documentation and/or other materials provided with the distribution.
+# 3. Neither the name of the University nor the names of its contributors
+#    may be used to endorse or promote products derived from this software
+#    without specific prior written permission.
+#
+# THIS SOFTWARE IS PROVIDED BY THE REGENTS AND CONTRIBUTORS ``AS IS'' AND
+# ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+# IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+# ARE DISCLAIMED.  IN NO EVENT SHALL THE REGENTS OR CONTRIBUTORS BE LIABLE
+# FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+# DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+# OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+# HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+# LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+# OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+# SUCH DAMAGE.
+
+#
+# Above each of the vop descriptors in lines starting with %%
+# is a specification of the locking protocol used by each vop call.
+# The first column is the name of the variable, the remaining three
+# columns are in, out and error respectively.  The "in" column defines
+# the lock state on input, the "out" column defines the state on successful
+# return, and the "error" column defines the locking state on error exit.
+#
+# The locking value can take the following values:
+# L: locked; not converted to type of lock.
+# E: locked with exclusive lock for this process.
+# U: unlocked.
+# -: not applicable.  vnode does not yet (or no longer) exists.
+# =: the same on input and output, may be either L or U.
+#
+# The parameter named "vpp" is assumed to be always used with double
+# indirection (**vpp) and that name is hard-coded in vnode_if.awk !
+#
+# Lines starting with %! specify a pre or post-condition function
+# to call before/after the vop call.
+#
+# If other such parameters are introduced, they have to be added to
+# the AWK script at the head of the definition of "add_debug_code()".
+#
+# --- PRUNED for toy-monolithic-kernel/Spark ---
+# Only the VOPs that fs/ext2fs/ext2_vnops.c's ext2_vnodeops table actually
+# assigns AND that this kernel's minimal port needs are kept (verbatim
+# blocks, unmodified from upstream FreeBSD). Dropped: whiteout, mknod,
+# fplookup_vexec/symlink, accessx, stat, update_atime, read_pgcache, ioctl,
+# poll, kqfilter, revoke, link, rename, need_inactive, lock1, unlock,
+# getwritemount, getlowvnode, advlock*, reallocblks, getpages*, putpages,
+# getacl/setacl/aclcheck (ext2fs only wires these #ifdef UFS_ACL, unused by
+# default), *extattr* (deleteextattr/getextattr/listextattr/setextattr/
+# closeextattr/openextattr), setlabel, vptocnp, allocate, advise, unp_*,
+# is_text/set_text/unset_text, add_writecount, fdatasync, copy_file_range,
+# vput_pair, deallocate, inotify*, delayed_setsize, spares.
+#
+
+vop_islocked {
+	IN struct vnode *vp;
+};
+
+
+%% lookup	dvp	L L L
+%% lookup	vpp	- L -
+
+# XXX - the lookup locking protocol defies simple description and depends
+#	on the flags and operation fields in the (cnp) structure.  Note
+#	especially that *vpp may equal dvp and both may be locked.
+
+vop_lookup {
+	IN struct vnode *dvp;
+	INOUT struct vnode **vpp;
+	IN struct componentname *cnp;
+};
+
+
+%% cachedlookup	dvp	L L L
+%% cachedlookup	vpp	- L -
+
+# This must be an exact copy of lookup.  See kern/vfs_cache.c for details.
+
+vop_cachedlookup {
+	IN struct vnode *dvp;
+	INOUT struct vnode **vpp;
+	IN struct componentname *cnp;
+};
+
+
+%% create	dvp	E E E
+%% create	vpp	- L -
+%! create	pre	vop_create_pre
+%! create	post	vop_create_post
+
+vop_create {
+	IN struct vnode *dvp;
+	OUT struct vnode **vpp;
+	IN struct componentname *cnp;
+	IN struct vattr *vap;
+};
+
+
+%% open		vp	L L L
+%! open		post	vop_open_post
+
+vop_open {
+	IN struct vnode *vp;
+	IN int mode;
+	IN struct ucred *cred;
+	IN struct thread *td;
+	IN struct file *fp;
+};
+
+
+%% close	vp	L L L
+%! close	post	vop_close_post
+
+vop_close {
+	IN struct vnode *vp;
+	IN int fflag;
+	IN struct ucred *cred;
+	IN struct thread *td;
+};
+
+
+%% access	vp	L L L
+
+vop_access {
+	IN struct vnode *vp;
+	IN accmode_t accmode;
+	IN struct ucred *cred;
+	IN struct thread *td;
+};
+
+
+%% getattr	vp	L L L
+
+vop_getattr {
+	IN struct vnode *vp;
+	OUT struct vattr *vap;
+	IN struct ucred *cred;
+};
+
+
+%% setattr	vp	E E E
+%! setattr	pre	vop_setattr_pre
+%! setattr	post	vop_setattr_post
+
+vop_setattr {
+	IN struct vnode *vp;
+	IN struct vattr *vap;
+	IN struct ucred *cred;
+};
+
+
+%% read		vp	L L L
+%! read		post	vop_read_post
+
+vop_read {
+	IN struct vnode *vp;
+	INOUT struct uio *uio;
+	IN int ioflag;
+	IN struct ucred *cred;
+};
+
+
+%% write	vp	L L L
+%! write	pre	vop_write_pre
+%! write	post	vop_write_post
+
+vop_write {
+	IN struct vnode *vp;
+	INOUT struct uio *uio;
+	IN int ioflag;
+	IN struct ucred *cred;
+};
+
+
+%% fsync	vp	- - -
+%! fsync	pre	vop_fsync_debugpre
+%! fsync	post	vop_fsync_debugpost
+
+vop_fsync {
+	IN struct vnode *vp;
+	IN int waitfor;
+	IN struct thread *td;
+};
+
+
+%% remove	dvp	E E E
+%% remove	vp	E E E
+%! remove	pre	vop_remove_pre
+%! remove	post	vop_remove_post
+
+vop_remove {
+	IN struct vnode *dvp;
+	IN struct vnode *vp;
+	IN struct componentname *cnp;
+};
+
+
+%% mkdir	dvp	E E E
+%% mkdir	vpp	- E -
+%! mkdir	pre	vop_mkdir_pre
+%! mkdir	post	vop_mkdir_post
+%! mkdir	debugpost vop_mkdir_debugpost
+
+vop_mkdir {
+	IN struct vnode *dvp;
+	OUT struct vnode **vpp;
+	IN struct componentname *cnp;
+	IN struct vattr *vap;
+};
+
+
+%% rmdir	dvp	E E E
+%% rmdir	vp	E E E
+%! rmdir	pre	vop_rmdir_pre
+%! rmdir	post	vop_rmdir_post
+
+vop_rmdir {
+	IN struct vnode *dvp;
+	IN struct vnode *vp;
+	IN struct componentname *cnp;
+};
+
+
+%% symlink	dvp	E E E
+%% symlink	vpp	- E -
+%! symlink	pre	vop_symlink_pre
+%! symlink	post	vop_symlink_post
+
+vop_symlink {
+	IN struct vnode *dvp;
+	OUT struct vnode **vpp;
+	IN struct componentname *cnp;
+	IN struct vattr *vap;
+	IN const char *target;
+};
+
+
+%% readdir	vp	L L L
+%! readdir	pre	vop_readdir_pre
+%! readdir	post	vop_readdir_post
+
+vop_readdir {
+	IN struct vnode *vp;
+	INOUT struct uio *uio;
+	IN struct ucred *cred;
+	INOUT int *eofflag;
+	OUT int *ncookies;
+	INOUT uint64_t **cookies;
+};
+
+
+%% readlink	vp	L L L
+
+vop_readlink {
+	IN struct vnode *vp;
+	INOUT struct uio *uio;
+	IN struct ucred *cred;
+};
+
+
+%% inactive	vp	E E E
+
+vop_inactive {
+	IN struct vnode *vp;
+};
+
+
+%% reclaim	vp	E E E
+%! reclaim	post	vop_reclaim_post
+
+vop_reclaim {
+	IN struct vnode *vp;
+};
+
+
+%% bmap		vp	L L L
+
+vop_bmap {
+	IN struct vnode *vp;
+	IN daddr_t bn;
+	OUT struct bufobj **bop;
+	IN daddr_t *bnp;
+	OUT int *runp;
+	OUT int *runb;
+};
+
+
+%% strategy	vp	L L L
+%! strategy	debugpre	vop_strategy_debugpre
+
+vop_strategy {
+	IN struct vnode *vp;
+	IN struct buf *bp;
+};
+
+
+%% print	vp	- - -
+
+vop_print {
+	IN struct vnode *vp;
+};
+
+
+%% pathconf	vp	L L L
+
+vop_pathconf {
+	IN struct vnode *vp;
+	IN int name;
+	OUT long *retval;
+};
+
+
+%% vptofh	vp	= = =
+
+vop_vptofh {
+	IN struct vnode *vp;
+	IN struct fid *fhp;
+};

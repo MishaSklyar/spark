@@ -62,7 +62,7 @@ void print(const char* s) {
 
 void _start() {
     print("\n------------------------------------------------\n");
-    print("Welcome to Init on Toy Monolithic Kernel!\n");
+    print("Welcome to Spark Init!\n");
     print("------------------------------------------------\n\n");
 
     while (1) {

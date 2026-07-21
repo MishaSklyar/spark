@@ -2,7 +2,7 @@
 name = "kernel"
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license = "BSD-2-Clause"
 
 [lib]
 name = "kernel"

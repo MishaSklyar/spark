@@ -18,3 +18,7 @@ userspace/busybox
 
 # Unrelated host runtime lib (LD_LIBRARY_PATH shim for local qemu launches)
 /lib/
+
+# Local tool state, not project source
+.claude/
+.tokensave/

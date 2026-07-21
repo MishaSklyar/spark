@@ -34,6 +34,26 @@ pub enum FileType {
     Zero,
     Directory,
     ProcMeminfo,
+    Urandom,
+    Kmsg,
+}
+
+// xorshift64* PRNG, reseeded from the PIT tick count (src/idt.rs
+// TIMER_TICKS) each time /dev/urandom is opened. Not cryptographically
+// secure - just needs to look non-repeating to userspace (musl's
+// getrandom()/arc4random callers, coreutils, etc), which this satisfies.
+static mut URANDOM_STATE: u64 = 0;
+
+fn urandom_next() -> u8 {
+    unsafe {
+        if URANDOM_STATE == 0 {
+            URANDOM_STATE = crate::idt::TIMER_TICKS.wrapping_mul(2685821657736338717).wrapping_add(1);
+        }
+        URANDOM_STATE ^= URANDOM_STATE << 13;
+        URANDOM_STATE ^= URANDOM_STATE >> 7;
+        URANDOM_STATE ^= URANDOM_STATE << 17;
+        (URANDOM_STATE.wrapping_mul(2685821657736338717) >> 56) as u8
+    }
 }
 
 #[derive(Clone)]
@@ -88,6 +108,29 @@ impl File {
         }
     }
 
+    pub fn open_urandom() -> Self {
+        Self {
+            inode_num: 0,
+            cursor: 0,
+            size: 0,
+            file_type: FileType::Urandom,
+            virtual_content: alloc::vec::Vec::new(),
+        }
+    }
+
+    // /dev/kmsg: kernel log ring. No in-kernel log buffer exists yet, so
+    // reads act like /dev/null (EOF) - only the write-sink side (userspace
+    // writing log lines out) is implemented here.
+    pub fn open_kmsg() -> Self {
+        Self {
+            inode_num: 0,
+            cursor: 0,
+            size: 0,
+            file_type: FileType::Kmsg,
+            virtual_content: alloc::vec::Vec::new(),
+        }
+    }
+
     // /proc/meminfo, generated fresh from the live physical frame
     // allocator (src/memory.rs) each time it's opened - matches busybox
     // `free`'s expectations (it parses this file directly as a fallback
@@ -121,6 +164,39 @@ impl File {
                     return 0;
                 }
                 let to_read = core::cmp::min(buf.len(), self.size - self.cursor);
+
+                // If the userspace ext2 translator (src/fs_ipc.rs,
+                // userspace/ext2_translator.c) is up, route through it -
+                // same read logic, but going through the translator keeps
+                // this path exercised/consistent with the write path
+                // below rather than silently diverging. Falls back to the
+                // original in-kernel read-only path (src/ext4.rs) if the
+                // translator hasn't been spawned (or failed to mount).
+                if crate::fs_ipc::translator_registered() {
+                    let mut done = 0usize;
+                    while done < to_read {
+                        let chunk = core::cmp::min(to_read - done, crate::fs_ipc::REP_SIZE - 24);
+                        let rep = crate::fs_ipc::call(
+                            crate::fs_ipc::FS_OP_READ,
+                            self.inode_num,
+                            (self.cursor + done) as u64,
+                            chunk as u32,
+                            &[],
+                        );
+                        if rep.status != 0 || rep.len == 0 {
+                            break;
+                        }
+                        let n = core::cmp::min(rep.len as usize, chunk);
+                        buf[done..done + n].copy_from_slice(&rep.data[..n]);
+                        done += n;
+                        if n < chunk {
+                            break; // short read (EOF/hole boundary)
+                        }
+                    }
+                    self.cursor += done;
+                    return done;
+                }
+
                 let fs = get_fs();
                 let inode = fs.read_inode(self.inode_num);
                 let file_data = fs.read_file(&inode);
@@ -183,6 +259,13 @@ impl File {
                 self.cursor += to_read;
                 to_read
             }
+            FileType::Urandom => {
+                for byte in buf.iter_mut() {
+                    *byte = urandom_next();
+                }
+                buf.len()
+            }
+            FileType::Kmsg => 0,
             _ => 0,
         }
     }
@@ -190,10 +273,47 @@ impl File {
     pub fn write(&mut self, buf: &[u8]) -> usize {
         match self.file_type {
             FileType::Regular => {
-                // Rootfs is read-only.
-                // Returning success without writing, or returning error.
-                // In our monolithic kernel, we can pretend the write succeeded,
-                // which prevents tools from crashing!
+                // If the translator is up, do a real write (in-place only
+                // for now - see ext2_translator.c's ext2_write TODO for
+                // the file-growth/allocation gap). Otherwise fall back to
+                // the old "pretend it succeeded" stub so tools that write
+                // without checking (and everything did, before the
+                // translator existed) don't crash.
+                if crate::fs_ipc::translator_registered() {
+                    let mut done = 0usize;
+                    while done < buf.len() {
+                        let chunk = core::cmp::min(buf.len() - done, crate::fs_ipc::REQ_SIZE - 20);
+                        let rep = crate::fs_ipc::call(
+                            crate::fs_ipc::FS_OP_WRITE,
+                            self.inode_num,
+                            (self.cursor + done) as u64,
+                            chunk as u32,
+                            &buf[done..done + chunk],
+                        );
+                        if rep.status != 0 || rep.len == 0 {
+                            break;
+                        }
+                        let n = rep.len as usize;
+                        done += n;
+                        if n < chunk {
+                            break; // couldn't write the whole chunk (e.g. hole - no alloc yet)
+                        }
+                    }
+                    self.cursor += done;
+                    if done == 0 && !buf.is_empty() {
+                        // No in-place space left (past EOF / no block
+                        // allocated there yet - see ext2_write's TODO,
+                        // allocation isn't implemented). A write() that
+                        // makes truly zero progress on a nonzero request
+                        // isn't a real success case any real filesystem
+                        // returns - callers (musl/busybox included) don't
+                        // expect "wrote 0 bytes, no error" and just retry
+                        // forever. Return a real -ENOSPC so callers stop.
+                        return (-28i64) as usize; // -ENOSPC
+                    }
+                    return done;
+                }
+
                 self.cursor += buf.len();
                 buf.len()
             }
@@ -222,6 +342,18 @@ impl File {
             FileType::Zero => {
                 buf.len()
             }
+            FileType::Urandom => {
+                buf.len()
+            }
+            FileType::Kmsg => {
+                // Log line write - route to serial so it's at least
+                // visible during boot/debugging (matches real /dev/kmsg's
+                // "printk buffer" role loosely, without a real ring).
+                for &byte in buf {
+                    crate::serial::write_serial_byte(byte);
+                }
+                buf.len()
+            }
             _ => 0,
         }
     }
@@ -238,8 +370,34 @@ pub fn vfs_open(path: &str) -> Option<File> {
     if path == "/dev/zero" {
         return Some(File::open_zero());
     }
+    if path == "/dev/urandom" || path == "/dev/random" {
+        return Some(File::open_urandom());
+    }
+    if path == "/dev/kmsg" {
+        return Some(File::open_kmsg());
+    }
     if path == "/proc/meminfo" {
         return Some(File::open_proc_meminfo());
+    }
+
+    // Translator up: LOOKUP through it (also exercises the same path the
+    // read/write hooks above depend on, instead of only using the
+    // in-kernel read-only ext4.rs lookup and then routing reads/writes
+    // elsewhere - keeps inode numbers consistent end to end).
+    if crate::fs_ipc::translator_registered() {
+        let rep = crate::fs_ipc::call(crate::fs_ipc::FS_OP_LOOKUP, 0, 0, path.len() as u32, path.as_bytes());
+        if rep.status == 0 {
+            let is_dir = (rep.mode & 0xF000) == 0x4000;
+            let file_type = if is_dir { FileType::Directory } else { FileType::Regular };
+            return Some(File {
+                inode_num: rep.inode,
+                cursor: 0,
+                size: rep.size as usize,
+                file_type,
+                virtual_content: alloc::vec::Vec::new(),
+            });
+        }
+        return None;
     }
 
     let fs = get_fs();
