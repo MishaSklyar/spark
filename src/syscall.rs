@@ -79,6 +79,41 @@ fn sys_write(fd: usize, buf: *const u8, count: usize) -> usize {
     file.write(slice)
 }
 
+// --- Filesystem translator IPC + raw disk access (src/fs_ipc.rs) ---
+// Not part of the Linux ABI - only the userspace ext2 translator process
+// calls these (numbers 500-503, see handle_linux_syscall dispatch).
+
+fn sys_fs_wait_request(buf: *mut u8, buf_len: usize) -> usize {
+    let slice = unsafe { core::slice::from_raw_parts_mut(buf, buf_len) };
+    crate::fs_ipc::wait_request(slice)
+}
+
+fn sys_fs_reply(buf: *const u8, len: usize) -> usize {
+    let slice = unsafe { core::slice::from_raw_parts(buf, len) };
+    crate::fs_ipc::reply(slice)
+}
+
+// Raw 512-byte sector I/O, gated to the translator process only - nothing
+// checks that today (toy kernel, no real privilege separation elsewhere
+// either), but the intent is these two are the *only* way anything in
+// userspace touches the disk directly; every other process goes through
+// the translator via the fs_ipc request/reply path instead.
+fn sys_disk_read(lba: u32, buf: *mut u8) -> usize {
+    let slice = unsafe { core::slice::from_raw_parts_mut(buf, 512) };
+    let mut sector = [0u8; 512];
+    crate::ide::ata_read_sector(lba, &mut sector);
+    slice.copy_from_slice(&sector);
+    0
+}
+
+fn sys_disk_write(lba: u32, buf: *const u8) -> usize {
+    let slice = unsafe { core::slice::from_raw_parts(buf, 512) };
+    let mut sector = [0u8; 512];
+    sector.copy_from_slice(slice);
+    crate::ide::ata_write_sector(lba, &sector);
+    0
+}
+
 // openat(dirfd, path, flags, mode): musl's opendir()/open() call this
 // (syscall 257), not legacy open (2), on any semi-modern glibc/musl. It
 // was completely unhandled (fell to default -ENOSYS), so opendir() always
@@ -87,8 +122,88 @@ fn sys_write(fd: usize, buf: *const u8, count: usize) -> usize {
 // `dirfd` is ignored: sys_chdir is a no-op and getcwd always returns "/",
 // so every path is already resolved as absolute/root-relative - there is
 // no real "relative to some other open dir fd" case to support yet.
-fn sys_openat(_dirfd: i32, path_ptr: *const u8, _flags: usize, _mode: usize) -> usize {
-    sys_open(path_ptr)
+//
+// flags/mode used to be ignored entirely too - fine while the fs was
+// read-only (every open() either found an existing file or failed), but
+// once real writes existed (src/fs_ipc.rs translator) that meant
+// O_CREAT/O_TRUNC silently did nothing: `echo x > newfile` failed
+// ("nonexistent directory" from vfs_open returning None) and `echo x >
+// existingfile` never truncated the old tail. Both now handled for real,
+// routed through the translator (crate::fs_ipc) when it's registered;
+// falls back to the old read-only-only behavior otherwise.
+const O_CREAT: usize = 0o100;
+const O_TRUNC: usize = 0o1000;
+
+fn sys_openat(_dirfd: i32, path_ptr: *const u8, flags: usize, mode: usize) -> usize {
+    if path_ptr.is_null() {
+        return -1i64 as usize;
+    }
+    let mut path = String::new();
+    let mut offset = 0;
+    unsafe {
+        while *path_ptr.add(offset) != 0 {
+            path.push(*path_ptr.add(offset) as char);
+            offset += 1;
+        }
+    }
+
+    if crate::serial::is_verbose() {
+        crate::serial::write_serial_str("sys_openat: path=");
+        crate::serial::write_serial_str(&path);
+        crate::serial::write_serial_str("\n");
+    }
+
+    let file = match vfs_open(&path) {
+        Some(mut f) => {
+            if (flags & O_TRUNC) != 0
+                && f.file_type == crate::vfs::FileType::Regular
+                && crate::fs_ipc::translator_registered()
+            {
+                let _ = crate::fs_ipc::call(crate::fs_ipc::FS_OP_TRUNCATE, f.inode_num, 0, 0, &[]);
+                f.size = 0;
+            }
+            Some(f)
+        }
+        None if (flags & O_CREAT) != 0 && crate::fs_ipc::translator_registered() => {
+            let linux_mode = 0o100000u32 | (mode as u32 & 0o7777); // S_IFREG | perms
+            let rep = crate::fs_ipc::call(crate::fs_ipc::FS_OP_CREATE, 0, linux_mode as u64, path.len() as u32, path.as_bytes());
+            if rep.status == 0 {
+                Some(crate::vfs::File::open_regular(rep.inode, 0))
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+
+    if let Some(file) = file {
+        if crate::serial::is_verbose() {
+            crate::serial::write_serial_str("sys_openat: found\n");
+        }
+        let proc = unsafe { &mut *get_current_process() };
+        let mut fd = None;
+        for i in 0..proc.fds.len() {
+            if proc.fds[i].is_none() {
+                fd = Some(i);
+                break;
+            }
+        }
+        match fd {
+            Some(idx) => {
+                proc.fds[idx] = Some(file);
+                idx
+            }
+            None => {
+                proc.fds.push(Some(file));
+                proc.fds.len() - 1
+            }
+        }
+    } else {
+        if crate::serial::is_verbose() {
+            crate::serial::write_serial_str("sys_openat: NOT FOUND\n");
+        }
+        (-2i64) as usize // -ENOENT
+    }
 }
 
 fn sys_open(path_ptr: *const u8) -> usize {
@@ -136,6 +251,38 @@ fn sys_open(path_ptr: *const u8) -> usize {
         // permitted" instead of "No such file or directory".
         (-2i64) as usize
     }
+}
+
+const SEEK_SET: usize = 0;
+const SEEK_CUR: usize = 1;
+const SEEK_END: usize = 2;
+
+// lseek(fd, offset, whence): never implemented at all before (fell to
+// -ENOSYS) - harmless while nothing needed a real file position beyond
+// sequential read/write, but ash's redirect-creation path (open() with
+// O_CREAT) calls lseek(fd, 0, SEEK_END) right after opening, and treats
+// ENOSYS as a hard error - crashes the whole shell (see AGENTS.md-style
+// history: this surfaced only once file *creation* actually started
+// working, since existing-file opens/reads apparently never exercised
+// this particular ash code path before).
+fn sys_lseek(fd: usize, offset: i64, whence: usize) -> usize {
+    let proc = unsafe { &mut *get_current_process() };
+    if fd >= proc.fds.len() || proc.fds[fd].is_none() {
+        return -9i64 as usize; // -EBADF
+    }
+    let file = proc.fds[fd].as_mut().unwrap();
+    let base: i64 = match whence {
+        SEEK_SET => 0,
+        SEEK_CUR => file.cursor as i64,
+        SEEK_END => file.size as i64,
+        _ => return -22i64 as usize, // -EINVAL
+    };
+    let new_pos = base + offset;
+    if new_pos < 0 {
+        return -22i64 as usize; // -EINVAL
+    }
+    file.cursor = new_pos as usize;
+    new_pos as usize
 }
 
 fn sys_close(fd: usize) -> usize {
@@ -416,10 +563,23 @@ fn sys_fstat(fd: usize, statbuf: *mut LinuxStat) -> usize {
         crate::mem::memset(statbuf as *mut u8, 0, core::mem::size_of::<LinuxStat>());
         if fd <= 2 {
             (*statbuf).st_mode = 0o020666;
-        } else {
-            (*statbuf).st_mode = 0o100644;
-            (*statbuf).st_size = 1024;
+            return 0;
         }
+    }
+    let proc = unsafe { &mut *get_current_process() };
+    if fd >= proc.fds.len() || proc.fds[fd].is_none() {
+        return -1i64 as usize;
+    }
+    let file = proc.fds[fd].as_ref().unwrap();
+    unsafe {
+        (*statbuf).st_dev = 1;
+        (*statbuf).st_ino = file.inode_num as u64;
+        (*statbuf).st_nlink = 1;
+        (*statbuf).st_size = file.size as i64;
+        (*statbuf).st_mode = match file.file_type {
+            crate::vfs::FileType::Directory => 0o040755,
+            _ => 0o100644,
+        };
     }
     0
 }
@@ -468,6 +628,12 @@ fn sys_getpid() -> usize {
     proc.pid
 }
 
+// No real kernel-thread support - every process is single-threaded here,
+// so tid == pid (matches sys_set_tid_address's existing assumption below).
+fn sys_gettid() -> usize {
+    sys_getpid()
+}
+
 fn sys_set_tid_address(tidptr: *mut i32) -> usize {
     let proc = unsafe { &*get_current_process() };
     proc.pid
@@ -478,6 +644,19 @@ fn sys_chdir(path_ptr: *const u8) -> usize {
 }
 
 fn sys_mmap(addr: usize, len: usize, _prot: usize, flags: usize, fd: usize, offset: usize) -> usize {
+    if crate::serial::is_verbose() {
+        crate::serial::write_serial_str("sys_mmap: addr=");
+        crate::serial::write_hex(addr as u64);
+        crate::serial::write_serial_str(" len=");
+        crate::serial::write_hex(len as u64);
+        crate::serial::write_serial_str(" flags=");
+        crate::serial::write_hex(flags as u64);
+        crate::serial::write_serial_str(" fd=");
+        crate::serial::write_hex(fd as u64);
+        crate::serial::write_serial_str(" off=");
+        crate::serial::write_hex(offset as u64);
+        crate::serial::write_serial_str("\n");
+    }
     let proc = unsafe { &mut *get_current_process() };
 
     let mmap_addr = if addr == 0 {
@@ -519,6 +698,11 @@ fn sys_mmap(addr: usize, len: usize, _prot: usize, flags: usize, fd: usize, offs
         proc.mmap_current = mmap_addr + aligned_len;
     }
 
+    if crate::serial::is_verbose() {
+        crate::serial::write_serial_str("sys_mmap: -> ");
+        crate::serial::write_hex(mmap_addr as u64);
+        crate::serial::write_serial_str("\n");
+    }
     mmap_addr
 }
 
@@ -655,6 +839,1361 @@ unsafe extern "C" fn vfork_child_trampoline() {
     );
 }
 
+// ============================================================================
+// Additional stub syscalls for comprehensive Linux ABI coverage (0-335)
+// ============================================================================
+
+fn sys_dup(oldfd: usize) -> usize {
+    let proc = unsafe { &mut *get_current_process() };
+    if oldfd >= proc.fds.len() || proc.fds[oldfd].is_none() {
+        return (-9i64) as usize; // -EBADF
+    }
+    let file = proc.fds[oldfd].as_ref().unwrap().clone();
+    for i in 0..proc.fds.len() {
+        if proc.fds[i].is_none() {
+            proc.fds[i] = Some(file);
+            return i;
+        }
+    }
+    proc.fds.push(Some(file));
+    proc.fds.len() - 1
+}
+
+fn sys_dup3(oldfd: usize, newfd: usize, _flags: usize) -> usize {
+    if oldfd == newfd {
+        return (-22i64) as usize; // -EINVAL
+    }
+    let proc = unsafe { &mut *get_current_process() };
+    if oldfd >= proc.fds.len() || proc.fds[oldfd].is_none() {
+        return (-9i64) as usize; // -EBADF
+    }
+    if newfd >= proc.fds.len() {
+        proc.fds.resize(newfd + 1, None);
+    }
+    proc.fds[newfd] = proc.fds[oldfd].clone();
+    newfd
+}
+
+fn sys_pipe(fildes: *mut i32) -> usize {
+    // Stub: return -ENOSYS so callers know it's not supported
+    (-38i64) as usize
+}
+
+fn sys_pipe2(fildes: *mut i32, _flags: usize) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_pread64(fd: usize, buf: *mut u8, count: usize, pos: u64) -> usize {
+    let proc = unsafe { &mut *get_current_process() };
+    if fd >= proc.fds.len() || proc.fds[fd].is_none() {
+        return -1i64 as usize;
+    }
+    let file = proc.fds[fd].as_mut().unwrap();
+    let saved_cursor = file.cursor;
+    file.cursor = pos as usize;
+    let n = sys_read(fd, buf, count);
+    let proc = unsafe { &mut *get_current_process() };
+    if let Some(file) = proc.fds[fd].as_mut() {
+        file.cursor = saved_cursor;
+    }
+    n
+}
+
+fn sys_pwrite64(fd: usize, buf: *const u8, count: usize, _pos: u64) -> usize {
+    sys_write(fd, buf, count)
+}
+
+fn sys_select(_n: usize, _inp: *mut u8, _outp: *mut u8, _exp: *mut u8, _tvp: *mut u8) -> usize {
+    0
+}
+
+fn sys_pselect6(_n: usize, _inp: *mut u8, _outp: *mut u8, _exp: *mut u8, _tsp: *mut u8, _sig: *mut u8) -> usize {
+    0
+}
+
+fn sys_sched_yield() -> usize {
+    crate::process::schedule();
+    0
+}
+
+fn sys_mremap(_old_addr: usize, _old_len: usize, _new_len: usize, _flags: usize, _new_addr: usize) -> usize {
+    (-38i64) as usize // -ENOSYS
+}
+
+fn sys_msync(_start: usize, _len: usize, _flags: usize) -> usize {
+    0
+}
+
+fn sys_mincore(_start: usize, _len: usize, _vec: *mut u8) -> usize {
+    0
+}
+
+fn sys_madvise(_start: usize, _len: usize, _behavior: usize) -> usize {
+    0
+}
+
+fn sys_shmget(_key: i32, _size: usize, _shmflg: i32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_shmat(_shmid: i32, _shmaddr: *mut u8, _shmflg: i32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_shmctl(_shmid: i32, _cmd: i32, _buf: *mut u8) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_shmdt(_shmaddr: *mut u8) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_pause() -> usize {
+    // Block until signal (which never comes in this toy kernel)
+    (-38i64) as usize
+}
+
+fn sys_getitimer(_which: i32, _value: *mut u8) -> usize {
+    0
+}
+
+fn sys_alarm(_seconds: u32) -> usize {
+    0
+}
+
+fn sys_setitimer(_which: i32, _value: *mut u8, _ovalue: *mut u8) -> usize {
+    0
+}
+
+fn sys_sendfile64(out_fd: usize, in_fd: usize, count: usize) -> usize {
+    sys_sendfile(out_fd, in_fd, count)
+}
+
+fn sys_connect(_fd: usize, _usockaddr: *mut u8, _addrlen: usize) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_accept(_fd: usize, _usockaddr: *mut u8, _addrlenptr: *mut u32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_sendto(_fd: usize, _msg: *mut u8, _len: usize, _flags: usize, _addr: *mut u8, _addrlen: usize) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_recvfrom(_fd: usize, _buf: *mut u8, _len: usize, _flags: usize, _addr: *mut u8, _addrlen: *mut u32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_sendmsg(_fd: usize, _msg: *mut u8, _flags: usize) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_recvmsg(_fd: usize, _msg: *mut u8, _flags: usize) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_shutdown(_fd: usize, _how: usize) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_bind(_fd: usize, _usockaddr: *mut u8, _addrlen: usize) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_listen(_fd: usize, _backlog: usize) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_getsockname(_fd: usize, _usockaddr: *mut u8, _addrlenptr: *mut u32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_getpeername(_fd: usize, _usockaddr: *mut u8, _addrlenptr: *mut u32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_socketpair(_domain: usize, _type: usize, _protocol: usize, _fds: *mut i32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_setsockopt(_fd: usize, _level: usize, _optname: usize, _optval: *mut u8, _optlen: usize) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_getsockopt(_fd: usize, _level: usize, _optname: usize, _optval: *mut u8, _optlen: *mut u32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_semget(_key: i32, _nsems: i32, _semflg: i32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_semop(_semid: i32, _sops: *mut u8, _nsops: usize) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_semctl(_semid: i32, _semnum: i32, _cmd: i32, _arg: usize) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_msgget(_key: i32, _msgflg: i32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_msgsnd(_msqid: i32, _msgp: *mut u8, _msgsz: usize, _msgflg: i32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_msgrcv(_msqid: i32, _msgp: *mut u8, _msgsz: usize, _msgtyp: i64, _msgflg: i32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_msgctl(_msqid: i32, _cmd: i32, _buf: *mut u8) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_flock(_fd: usize, _cmd: usize) -> usize {
+    0
+}
+
+fn sys_fsync(_fd: usize) -> usize {
+    0
+}
+
+fn sys_fdatasync(_fd: usize) -> usize {
+    0
+}
+
+fn sys_truncate(_path: *const u8, _length: i64) -> usize {
+    0
+}
+
+fn sys_ftruncate(_fd: usize, _length: i64) -> usize {
+    0
+}
+
+fn sys_getdents(_fd: usize, _dirp: *mut u8, _count: usize) -> usize {
+    // Fallback to getdents64
+    sys_getdents64(_fd, _dirp, _count)
+}
+
+fn sys_getcwd_real(buf: *mut u8, size: usize) -> usize {
+    sys_getcwd(buf, size)
+}
+
+fn sys_fchdir(_fd: usize) -> usize {
+    0
+}
+
+fn sys_rename(_oldpath: *const u8, _newpath: *const u8) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_mkdir(_path: *const u8, _mode: u32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_rmdir(_path: *const u8) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_creat(path: *const u8, mode: u32) -> usize {
+    sys_openat(0, path, 0o100 | 0o1000, mode as usize)
+}
+
+fn sys_unlink(_path: *const u8) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_symlink(_target: *const u8, _linkpath: *const u8) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_readlinkat(_dirfd: usize, _path: *const u8, _buf: *mut u8, _bufsiz: usize) -> usize {
+    sys_readlink(_path, _buf, _bufsiz)
+}
+
+fn sys_chmod(_path: *const u8, _mode: u32) -> usize {
+    0
+}
+
+fn sys_fchmod(_fd: usize, _mode: u32) -> usize {
+    0
+}
+
+fn sys_chown(_path: *const u8, _uid: i32, _gid: i32) -> usize {
+    0
+}
+
+fn sys_fchown(_fd: usize, _uid: i32, _gid: i32) -> usize {
+    0
+}
+
+fn sys_lchown(_path: *const u8, _uid: i32, _gid: i32) -> usize {
+    0
+}
+
+fn sys_umask(_mask: u32) -> usize {
+    0o022 // Return previous umask (typical default)
+}
+
+#[repr(C)]
+struct LinuxTimeval {
+    tv_sec: i64,
+    tv_usec: i64,
+}
+
+fn sys_gettimeofday(_tv: *mut LinuxTimeval, _tz: *mut u8) -> usize {
+    if !_tv.is_null() {
+        unsafe {
+            let ticks = crate::idt::TIMER_TICKS;
+            (*_tv).tv_sec = (ticks / 100) as i64;
+            (*_tv).tv_usec = ((ticks % 100) * 10000) as i64;
+        }
+    }
+    0
+}
+
+fn sys_time(tloc: *mut i64) -> usize {
+    let ticks = unsafe { crate::idt::TIMER_TICKS };
+    let seconds = (ticks / 100) as i64;
+    if !tloc.is_null() {
+        unsafe { *tloc = seconds; }
+    }
+    seconds as usize
+}
+
+#[repr(C)]
+struct LinuxRusage {
+    ru_utime: LinuxTimeval,
+    ru_stime: LinuxTimeval,
+    ru_maxrss: i64, ru_ixrss: i64, ru_idrss: i64, ru_isrss: i64,
+    ru_minflt: i64, ru_majflt: i64, ru_nswap: i64, ru_inblock: i64,
+    ru_oublock: i64, ru_msgsnd: i64, ru_msgrcv: i64, ru_nsignals: i64,
+    ru_nvcsw: i64, ru_nivcsw: i64,
+}
+
+fn sys_getrusage(_who: i32, _usage: *mut LinuxRusage) -> usize {
+    if !_usage.is_null() {
+        unsafe { crate::mem::memset(_usage as *mut u8, 0, core::mem::size_of::<LinuxRusage>()); }
+    }
+    0
+}
+
+#[repr(C)]
+struct LinuxRlimit {
+    rlim_cur: u64,
+    rlim_max: u64,
+}
+
+fn sys_getrlimit(_resource: u32, _rlim: *mut LinuxRlimit) -> usize {
+    if !_rlim.is_null() {
+        unsafe {
+            (*_rlim).rlim_cur = 0xFFFFFFFF; // RLIM_INFINITY (soft)
+            (*_rlim).rlim_max = 0xFFFFFFFF; // RLIM_INFINITY (hard)
+        }
+    }
+    0
+}
+
+fn sys_prlimit64(_pid: usize, _resource: u32, _new_rlim: *mut LinuxRlimit, _old_rlim: *mut LinuxRlimit) -> usize {
+    if !_old_rlim.is_null() {
+        unsafe {
+            (*_old_rlim).rlim_cur = 0xFFFFFFFF;
+            (*_old_rlim).rlim_max = 0xFFFFFFFF;
+        }
+    }
+    0
+}
+
+fn sys_setrlimit(_resource: u32, _rlim: *mut LinuxRlimit) -> usize {
+    0
+}
+
+fn sys_setresuid(_ruid: i32, _euid: i32, _suid: i32) -> usize {
+    0
+}
+
+fn sys_getresuid(_ruid: *mut i32, _euid: *mut i32, _suid: *mut i32) -> usize {
+    if !_ruid.is_null() { unsafe { *_ruid = 0; } }
+    if !_euid.is_null() { unsafe { *_euid = 0; } }
+    if !_suid.is_null() { unsafe { *_suid = 0; } }
+    0
+}
+
+fn sys_setresgid(_rgid: i32, _egid: i32, _sgid: i32) -> usize {
+    0
+}
+
+fn sys_getresgid(_rgid: *mut i32, _egid: *mut i32, _sgid: *mut i32) -> usize {
+    if !_rgid.is_null() { unsafe { *_rgid = 0; } }
+    if !_egid.is_null() { unsafe { *_egid = 0; } }
+    if !_sgid.is_null() { unsafe { *_sgid = 0; } }
+    0
+}
+
+fn sys_setreuid(_ruid: i32, _euid: i32) -> usize {
+    0
+}
+
+fn sys_setregid(_rgid: i32, _egid: i32) -> usize {
+    0
+}
+
+fn sys_setfsuid(_uid: i32) -> usize {
+    0
+}
+
+fn sys_setfsgid(_gid: i32) -> usize {
+    0
+}
+
+fn sys_getgroups(_size: usize, _list: *mut i32) -> usize {
+    // Empty supplementary group list (just root group 0)
+    if _size > 0 && !_list.is_null() {
+        unsafe { *_list = 0; }
+    }
+    1
+}
+
+fn sys_setgroups(_size: usize, _list: *const i32) -> usize {
+    0
+}
+
+fn sys_getsid(_pid: usize) -> usize {
+    let proc = unsafe { &*get_current_process() };
+    proc.pid
+}
+
+fn sys_setpgid_real(_pid: i32, _pgid: i32) -> usize {
+    sys_setpgid(_pid, _pgid)
+}
+
+fn sys_rt_sigprocmask(_how: i32, _set: *const u8, _oset: *mut u8, _sigsetsize: usize) -> usize {
+    0
+}
+
+fn sys_rt_sigtimedwait(_uthese: *mut u8, _info: *mut u8, _uts: *mut u8, _sigsetsize: usize) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_rt_sigqueueinfo(_tgid: i32, _sig: i32, _info: *mut u8) -> usize {
+    0
+}
+
+fn sys_rt_sigsuspend(_unewset: *mut u8, _sigsetsize: usize) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_sigaltstack(_uss: *mut u8, _uoss: *mut u8) -> usize {
+    0
+}
+
+fn sys_tkill(_tid: usize, _sig: i32) -> usize {
+    0
+}
+
+fn sys_tgkill(_tgid: usize, _tid: usize, _sig: i32) -> usize {
+    0
+}
+
+fn sys_times(_tbuf: *mut u8) -> usize {
+    if !_tbuf.is_null() {
+        unsafe { crate::mem::memset(_tbuf, 0, 16 * core::mem::size_of::<i64>()); }
+    }
+    0
+}
+
+fn sys_setuid(_uid: i32) -> usize {
+    0
+}
+
+fn sys_setgid(_gid: i32) -> usize {
+    0
+}
+
+fn sys_getgroups_real(_size: usize, _list: *mut i32) -> usize {
+    sys_getgroups(_size, _list)
+}
+
+fn sys_setpgid_stub(_pid: i32, _pgid: i32) -> usize {
+    sys_setpgid(_pid, _pgid)
+}
+
+fn sys_getgroups_simple(_size: usize, _list: *mut i32) -> usize {
+    sys_getgroups(_size, _list)
+}
+
+fn sys_capget(_hdrp: *mut u8, _datap: *mut u8) -> usize {
+    if !_hdrp.is_null() {
+        unsafe {
+            // __user_cap_header_struct: version = _LINUX_CAPABILITY_VERSION_3 = 0x20080522, pid = 0
+            *(_hdrp as *mut u32) = 0x20080522;
+            *((_hdrp as *mut u32).add(1)) = 0;
+        }
+    }
+    if !_datap.is_null() {
+        unsafe { crate::mem::memset(_datap, 0xFF, 8); } // All capabilities enabled
+    }
+    0
+}
+
+fn sys_capset(_hdrp: *mut u8, _datap: *mut u8) -> usize {
+    0
+}
+
+fn sys_vhangup() -> usize {
+    0
+}
+
+fn sys_prctl(_option: usize, _arg2: usize, _arg3: usize, _arg4: usize, _arg5: usize) -> usize {
+    0
+}
+
+fn sys_personality(_pers: usize) -> usize {
+    0
+}
+
+fn sys_statfs(_path: *const u8, _buf: *mut u8) -> usize {
+    if !_buf.is_null() {
+        unsafe { crate::mem::memset(_buf, 0, 112); } // sizeof struct statfs
+    }
+    0
+}
+
+fn sys_fstatfs(_fd: usize, _buf: *mut u8) -> usize {
+    if !_buf.is_null() {
+        unsafe { crate::mem::memset(_buf, 0, 112); }
+    }
+    0
+}
+
+fn sys_sysfs(_option: usize, _arg1: *const u8, _arg2: *const u8) -> usize {
+    0
+}
+
+fn sys_getpriority(_which: i32, _who: i32) -> usize {
+    10 // Default nice value
+}
+
+fn sys_setpriority(_which: i32, _who: i32, _niceval: i32) -> usize {
+    0
+}
+
+fn sys_sched_setparam(_pid: usize, _param: *mut u8) -> usize {
+    0
+}
+
+fn sys_sched_getparam(_pid: usize, _param: *mut u8) -> usize {
+    if !_param.is_null() {
+        unsafe { crate::mem::memset(_param, 0, 4); } // sizeof(struct sched_param)
+    }
+    0
+}
+
+fn sys_sched_setscheduler(_pid: usize, _policy: i32, _param: *mut u8) -> usize {
+    0
+}
+
+fn sys_sched_getscheduler(_pid: usize) -> usize {
+    0 // SCHED_OTHER
+}
+
+fn sys_sched_get_priority_max(_policy: i32) -> usize {
+    0
+}
+
+fn sys_sched_get_priority_min(_policy: i32) -> usize {
+    0
+}
+
+fn sys_sched_rr_get_interval(_pid: usize, _interval: *mut u8) -> usize {
+    if !_interval.is_null() {
+        unsafe {
+            // struct timespec: 10ms time quantum
+            *(_interval as *mut i64) = 0;
+            *((_interval as *mut i64).add(1)) = 10_000_000; // 10ms in nanoseconds
+        }
+    }
+    0
+}
+
+fn sys_sched_setaffinity(_pid: usize, _cpusetsize: usize, _mask: *mut u8) -> usize {
+    0
+}
+
+fn sys_sched_getaffinity(_pid: usize, _cpusetsize: usize, _mask: *mut u8) -> usize {
+    if !_mask.is_null() && _cpusetsize >= 8 {
+        unsafe {
+            // Set bit 0 (CPU 0 available)
+            *(_mask as *mut u64) = 1;
+        }
+    }
+    0
+}
+
+fn sys_mlock(_start: usize, _len: usize) -> usize {
+    0
+}
+
+fn sys_munlock(_start: usize, _len: usize) -> usize {
+    0
+}
+
+fn sys_mlockall(_flags: i32) -> usize {
+    0
+}
+
+fn sys_munlockall() -> usize {
+    0
+}
+
+fn sys_mlock2(_start: usize, _len: usize, _flags: u32) -> usize {
+    0
+}
+
+fn sys_iopl(_level: u32) -> usize {
+    0
+}
+
+fn sys_ioperm(_from: u64, _to: u64, _turn_on: i32) -> usize {
+    0
+}
+
+fn sys_sethostname(_name: *const u8, _len: usize) -> usize {
+    0
+}
+
+fn sys_setdomainname(_name: *const u8, _len: usize) -> usize {
+    0
+}
+
+fn sys_getuid_stub() -> usize {
+    0
+}
+
+fn sys_getgid_stub() -> usize {
+    0
+}
+
+fn sys_geteuid_stub() -> usize {
+    0
+}
+
+fn sys_getegid_stub() -> usize {
+    0
+}
+
+fn sys_getpgid_real(_pid: i32) -> usize {
+    sys_getpgid(_pid)
+}
+
+fn sys_getpgrp() -> usize {
+    let proc = unsafe { &*get_current_process() };
+    proc.pgid
+}
+
+fn sys_umount2(_target: *const u8, _flags: usize) -> usize {
+    0
+}
+
+fn sys_mount(_source: *const u8, _target: *const u8, _fstype: *const u8, _flags: usize, _data: *const u8) -> usize {
+    (-1i64) as usize
+}
+
+fn sys_pivot_root(_new_root: *const u8, _put_old: *const u8) -> usize {
+    (-1i64) as usize
+}
+
+fn sys_sync() -> usize {
+    0
+}
+
+fn sys_acct(_name: *const u8) -> usize {
+    0
+}
+
+fn sys_settimeofday(_tv: *mut LinuxTimeval, _tz: *mut u8) -> usize {
+    0
+}
+
+fn sys_adjtimex(_txc_p: *mut u8) -> usize {
+    5 // TIME_OK
+}
+
+fn sys_getppid_stub() -> usize {
+    sys_getppid()
+}
+
+fn sys_sethostname_stub(_name: *const u8, _len: usize) -> usize {
+    0
+}
+
+fn sys_setdomainname_stub(_name: *const u8, _len: usize) -> usize {
+    0
+}
+
+fn sys_getuid_full() -> usize { 0 }
+fn sys_setuid_full(_uid: i32) -> usize { 0 }
+fn sys_getgid_full() -> usize { 0 }
+fn sys_setgid_full(_gid: i32) -> usize { 0 }
+fn sys_geteuid_full() -> usize { 0 }
+fn sys_getegid_full() -> usize { 0 }
+
+fn sys_getgroups_full(_size: usize, _list: *mut i32) -> usize {
+    sys_getgroups(_size, _list)
+}
+
+fn sys_setgroups_full(_size: usize, _list: *const i32) -> usize {
+    0
+}
+
+fn sys_rt_sigpending_full(_set: *mut u8, _size: usize) -> usize {
+    0
+}
+
+fn sys_mremap_stub(_old: usize, _oldlen: usize, _newlen: usize, _flags: usize, _new: usize) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_syslog(_type: i32, _bufp: *mut u8, _len: usize) -> usize {
+    0
+}
+
+fn sys_ptrace(_request: usize, _pid: usize, _addr: usize, _data: usize) -> usize {
+    (-1i64) as usize
+}
+
+fn sys_getpgid_full(_pid: i32) -> usize {
+    sys_getpgid(_pid)
+}
+
+fn sys_setpgid_full(_pid: i32, _pgid: i32) -> usize {
+    sys_setpgid(_pid, _pgid)
+}
+
+fn sys_getsid_full(_pid: usize) -> usize {
+    let proc = unsafe { &*get_current_process() };
+    proc.pid
+}
+
+fn sys_setsid_full() -> usize {
+    sys_setsid()
+}
+
+fn sys_getppid_full() -> usize {
+    sys_getppid()
+}
+
+fn sys_nanosleep_real(_req: *const u8, _rem: *mut u8) -> usize {
+    // Actually yield to the scheduler briefly
+    crate::process::schedule();
+    0
+}
+
+fn sys_clock_nanosleep(_clockid: i32, _flags: i32, _request: *const u8, _remain: *mut u8) -> usize {
+    crate::process::schedule();
+    0
+}
+
+fn sys_clock_getres(_clk_id: i32, _res: *mut i64) -> usize {
+    if !_res.is_null() {
+        unsafe {
+            *_res = 0;
+            *_res.add(1) = 1_000_000; // 1ms resolution in nanoseconds
+        }
+    }
+    0
+}
+
+fn sys_getitimer_stub(_which: i32, _value: *mut u8) -> usize {
+    0
+}
+
+fn sys_setitimer_stub(_which: i32, _value: *mut u8, _ovalue: *mut u8) -> usize {
+    0
+}
+
+fn sys_mprotect_stub(_addr: usize, _len: usize, _prot: usize) -> usize {
+    0
+}
+
+fn sys_munmap_stub(_addr: usize, _len: usize) -> usize {
+    0
+}
+
+fn sys_rt_sigaction_stub(_sig: i32, _act: *const u8, _oact: *mut u8, _size: usize) -> usize {
+    0
+}
+
+fn sys_rt_sigprocmask_stub(_how: i32, _set: *const u8, _oset: *mut u8, _size: usize) -> usize {
+    0
+}
+
+fn sys_kill_stub(_pid: i32, _sig: i32) -> usize {
+    0
+}
+
+fn sys_tkill_stub(_tid: usize, _sig: i32) -> usize {
+    0
+}
+
+fn sys_tgkill_stub(_tgid: usize, _tid: usize, _sig: i32) -> usize {
+    0
+}
+
+fn sys_sigaltstack_stub(_uss: *mut u8, _uoss: *mut u8) -> usize {
+    0
+}
+
+fn sys_ugetrlimit(_resource: u32, _rlim: *mut LinuxRlimit) -> usize {
+    sys_getrlimit(_resource, _rlim)
+}
+
+fn sys_mmap_pgoff(_addr: usize, _len: usize, _prot: usize, _flags: usize, _fd: usize, _pgoff: usize) -> usize {
+    sys_mmap(_addr, _len, _prot, _flags, _fd, _pgoff * 4096)
+}
+
+fn sys_access_stub(_path: *const u8, _mode: usize) -> usize {
+    0
+}
+
+fn sys_select_stub(_n: usize, _inp: *mut u8, _outp: *mut u8, _exp: *mut u8, _tvp: *mut u8) -> usize {
+    0
+}
+
+fn sys_pipe_stub(_fildes: *mut i32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_dup_stub(_oldfd: usize) -> usize {
+    sys_dup(_oldfd)
+}
+
+fn sys_dup2_stub(_oldfd: usize, _newfd: usize) -> usize {
+    sys_dup2(_oldfd, _newfd)
+}
+
+fn sys_dup3_stub(_oldfd: usize, _newfd: usize, _flags: usize) -> usize {
+    sys_dup3(_oldfd, _newfd, _flags)
+}
+
+fn sys_pread64_stub(fd: usize, buf: *mut u8, count: usize, pos: u64) -> usize {
+    sys_pread64(fd, buf, count, pos)
+}
+
+fn sys_pwrite64_stub(_fd: usize, _buf: *const u8, _count: usize, _pos: u64) -> usize {
+    sys_write(_fd, _buf, _count)
+}
+
+fn sys_unlinkat_stub(_dirfd: usize, _path: *const u8, _flags: usize) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_mkdirat_stub(_dirfd: usize, _path: *const u8, _mode: u32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_mknodat_stub(_dirfd: usize, _path: *const u8, _mode: u32, _dev: u32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_fchownat_stub(_dirfd: usize, _path: *const u8, _uid: i32, _gid: i32, _flags: usize) -> usize {
+    0
+}
+
+fn sys_futimesat_stub(_dirfd: usize, _path: *const u8, _times: *mut LinuxTimeval) -> usize {
+    0
+}
+
+fn sys_renameat_stub(_olddirfd: usize, _oldpath: *const u8, _newdirfd: usize, _newpath: *const u8) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_linkat_stub(_olddirfd: usize, _oldpath: *const u8, _newdirfd: usize, _newpath: *const u8, _flags: usize) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_symlinkat_stub(_target: *const u8, _newdirfd: usize, _linkpath: *const u8) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_readlinkat_stub(_dirfd: usize, _path: *const u8, _buf: *mut u8, _bufsiz: usize) -> usize {
+    sys_readlink(_path, _buf, _bufsiz)
+}
+
+fn sys_fchmodat_stub(_dirfd: usize, _path: *const u8, _mode: u32) -> usize {
+    0
+}
+
+fn sys_faccessat_stub(_dirfd: usize, _path: *const u8, _mode: i32) -> usize {
+    0
+}
+
+fn sys_faccessat2_stub(_dirfd: usize, _path: *const u8, _mode: i32, _flags: i32) -> usize {
+    0
+}
+
+fn sys_unshare_stub(_flags: usize) -> usize {
+    0
+}
+
+fn sys_set_robust_list_stub(_head: *mut u8, _len: usize) -> usize {
+    0
+}
+
+fn sys_get_robust_list_stub(_pid: i32, _head: *mut u8, _len: *mut usize) -> usize {
+    0
+}
+
+fn sys_epoll_create_stub(_size: i32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_epoll_create1_stub(_flags: i32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_epoll_ctl_stub(_epfd: i32, _op: i32, _fd: i32, _event: *mut u8) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_epoll_wait_stub(_epfd: i32, _events: *mut u8, _maxevents: i32, _timeout: i32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_epoll_pwait_stub(_epfd: i32, _events: *mut u8, _maxevents: i32, _timeout: i32, _sigmask: *mut u8) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_eventfd2_stub(_initval: u32, _flags: i32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_signalfd4_stub(_ufd: i32, _usigmask: *mut u8, _sigsetsize: usize, _flags: i32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_timerfd_create_stub(_clockid: i32, _flags: i32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_timerfd_settime_stub(_ufd: i32, _flags: i32, _utmr: *mut u8, _otmr: *mut u8) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_timerfd_gettime_stub(_ufd: i32, _otmr: *mut u8) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_accept4_stub(_fd: usize, _usockaddr: *mut u8, _addrlenptr: *mut u32, _flags: usize) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_signalfd_stub(_ufd: i32, _usigmask: *mut u8, _sigsetsize: usize) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_eventfd_stub(_initval: u32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_timer_create_stub(_clockid: i32, _sev: *mut u8, _timerid: *mut i32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_timer_settime_stub(_timerid: i32, _flags: i32, _new_setting: *mut u8, _old_setting: *mut u8) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_timer_gettime_stub(_timerid: i32, _setting: *mut u8) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_timer_getoverrun_stub(_timerid: i32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_timer_delete_stub(_timerid: i32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_mq_open_stub(_name: *const u8, _oflag: i32, _mode: u32, _attr: *mut u8) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_mq_unlink_stub(_name: *const u8) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_mq_timedsend_stub(_mqdes: i32, _msg_ptr: *const u8, _msg_len: usize, _msg_prio: u32, _abs_timeout: *mut u8) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_mq_timedreceive_stub(_mqdes: i32, _msg_ptr: *mut u8, _msg_len: usize, _msg_prio: *mut u32, _abs_timeout: *mut u8) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_mq_notify_stub(_mqdes: i32, _notification: *mut u8) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_mq_getsetattr_stub(_mqdes: i32, _mqstat: *mut u8, _omqstat: *mut u8) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_msgget_stub(_key: i32, _msgflg: i32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_msgsnd_stub(_msqid: i32, _msgp: *mut u8, _msgsz: usize, _msgflg: i32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_msgrcv_stub(_msqid: i32, _msgp: *mut u8, _msgsz: usize, _msgtyp: i64, _msgflg: i32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_msgctl_stub(_msqid: i32, _cmd: i32, _buf: *mut u8) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_shmget_stub(_key: i32, _size: usize, _shmflg: i32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_shmat_stub(_shmid: i32, _shmaddr: *mut u8, _shmflg: i32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_shmctl_stub(_shmid: i32, _cmd: i32, _buf: *mut u8) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_shmdt_stub(_shmaddr: *mut u8) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_semget_stub(_key: i32, _nsems: i32, _semflg: i32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_semop_stub(_semid: i32, _sops: *mut u8, _nsops: usize) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_semtimedop_stub(_semid: i32, _sops: *mut u8, _nsops: usize, _timeout: *mut u8) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_semctl_stub(_semid: i32, _semnum: i32, _cmd: i32, _arg: usize) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_socket_stub(_domain: usize, _type: usize, _protocol: usize) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_connect_stub(_fd: usize, _usockaddr: *mut u8, _addrlen: usize) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_accept_stub(_fd: usize, _usockaddr: *mut u8, _addrlenptr: *mut u32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_sendto_stub(_fd: usize, _msg: *mut u8, _len: usize, _flags: usize, _addr: *mut u8, _addrlen: usize) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_recvfrom_stub(_fd: usize, _buf: *mut u8, _len: usize, _flags: usize, _addr: *mut u8, _addrlen: *mut u32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_sendmsg_stub(_fd: usize, _msg: *mut u8, _flags: usize) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_recvmsg_stub(_fd: usize, _msg: *mut u8, _flags: usize) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_shutdown_stub(_fd: usize, _how: usize) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_bind_stub(_fd: usize, _usockaddr: *mut u8, _addrlen: usize) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_listen_stub(_fd: usize, _backlog: usize) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_getsockname_stub(_fd: usize, _usockaddr: *mut u8, _addrlenptr: *mut u32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_getpeername_stub(_fd: usize, _usockaddr: *mut u8, _addrlenptr: *mut u32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_socketpair_stub(_domain: usize, _type: usize, _protocol: usize, _fds: *mut i32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_setsockopt_stub(_fd: usize, _level: usize, _optname: usize, _optval: *mut u8, _optlen: usize) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_getsockopt_stub(_fd: usize, _level: usize, _optname: usize, _optval: *mut u8, _optlen: *mut u32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_waitid_stub(_idtype: i32, _id: i32, _infop: *mut u8, _options: i32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_mmap_stub(_addr: usize, _len: usize, _prot: usize, _flags: usize, _fd: usize, _off: usize) -> usize {
+    sys_mmap(_addr, _len, _prot, _flags, _fd, _off)
+}
+
+fn sys_prlimit64_stub(_pid: usize, _resource: u32, _new_rlim: *mut LinuxRlimit, _old_rlim: *mut LinuxRlimit) -> usize {
+    sys_prlimit64(_pid, _resource, _new_rlim, _old_rlim)
+}
+
+fn sys_renameat2_stub(_olddirfd: usize, _oldpath: *const u8, _newdirfd: usize, _newpath: *const u8, _flags: usize) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_getrandom_stub(_buf: *mut u8, _buflen: usize, _flags: u32) -> usize {
+    // Fill with deterministic pseudo-random data (not real randomness)
+    unsafe {
+        let mut i = 0;
+        while i < _buflen {
+            // Simple LCG based on timer ticks
+            let val = (crate::idt::TIMER_TICKS.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)) as u8;
+            *_buf.add(i) = val;
+            i += 1;
+        }
+    }
+    _buflen
+}
+
+fn sys_memfd_create_stub(_name: *const u8, _flags: u32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_statx_stub(_dirfd: usize, _path: *const u8, _flags: usize, _mask: u32, _statxbuf: *mut u8) -> usize {
+    0
+}
+
+fn sys_rseq_stub(_rseq: *mut u8, _rseq_len: usize, _flags: u32, _sig: u32) -> usize {
+    0
+}
+
+fn sys_preadv_stub(_fd: usize, _iov: *const IoVecMut, _iovcnt: usize, _pos_l: u64, _pos_h: u64) -> usize {
+    sys_readv(_fd, _iov, _iovcnt)
+}
+
+fn sys_pwritev_stub(_fd: usize, _iov: *const IoVec, _iovcnt: usize, _pos_l: u64, _pos_h: u64) -> usize {
+    sys_writev(_fd, _iov, _iovcnt)
+}
+
+fn sys_preadv2_stub(_fd: usize, _iov: *const IoVecMut, _iovcnt: usize, _pos_l: u64, _pos_h: u64, _flags: usize) -> usize {
+    sys_readv(_fd, _iov, _iovcnt)
+}
+
+fn sys_pwritev2_stub(_fd: usize, _iov: *const IoVec, _iovcnt: usize, _pos_l: u64, _pos_h: u64, _flags: usize) -> usize {
+    sys_writev(_fd, _iov, _iovcnt)
+}
+
+fn sys_perf_event_open_stub(_attr_uptr: *mut u8, _pid: usize, _cpu: usize, _group_fd: i32, _flags: usize) -> usize {
+    (-1i64) as usize
+}
+
+fn sys_recvmmsg_stub(_fd: usize, _mmsg: *mut u8, _vlen: usize, _flags: usize, _timeout: *mut u8) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_sendmmsg_stub(_fd: usize, _mmsg: *mut u8, _vlen: usize, _flags: usize) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_fanotify_init_stub(_flags: usize, _event_f_flags: u32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_fanotify_mark_stub(_fanotify_fd: usize, _flags: usize, _mask: u64, _dirfd: i32, _pathname: *const u8) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_name_to_handle_at_stub(_dirfd: i32, _name: *const u8, _handle: *mut u8, _mnt_id: *mut i32, _flags: i32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_open_by_handle_at_stub(_mount_fd: i32, _handle: *mut u8, _flags: i32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_clock_adjtime_stub(_clk_id: i32, _tx: *mut u8) -> usize {
+    0
+}
+
+fn sys_syncfs_stub(_fd: usize) -> usize {
+    0
+}
+
+fn sys_setns_stub(_fd: usize, _nstype: i32) -> usize {
+    0
+}
+
+fn sys_getcpu_stub(_cpu: *mut u32, _node: *mut u32, _tcache: *mut u8) -> usize {
+    if !_cpu.is_null() { unsafe { *_cpu = 0; } }
+    if !_node.is_null() { unsafe { *_node = 0; } }
+    0
+}
+
+fn sys_process_vm_readv_stub(_pid: i32, _local_iov: *mut u8, _local_iovcnt: usize, _remote_iov: *mut u8, _remote_iovcnt: usize, _flags: usize) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_process_vm_writev_stub(_pid: i32, _local_iov: *mut u8, _local_iovcnt: usize, _remote_iov: *mut u8, _remote_iovcnt: usize, _flags: usize) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_kcmp_stub(_pid1: usize, _pid2: usize, _type: usize, _idx1: usize, _idx2: usize) -> usize {
+    0
+}
+
+fn sys_finit_module_stub(_fd: usize, _params: *const u8, _flags: u32) -> usize {
+    (-1i64) as usize
+}
+
+fn sys_sched_setattr_stub(_pid: usize, _attr: *mut u8, _flags: u32) -> usize {
+    0
+}
+
+fn sys_sched_getattr_stub(_pid: usize, _attr: *mut u8, _size: u32, _flags: u32) -> usize {
+    if !_attr.is_null() {
+        unsafe { crate::mem::memset(_attr, 0, _size as usize); }
+    }
+    0
+}
+
+fn sys_seccomp_stub(_op: u32, _flags: u32, _arg: *mut u8) -> usize {
+    0
+}
+
+fn sys_bpf_stub(_cmd: i32, _attr: *mut u8, _size: u32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_execveat_stub(_dirfd: i32, _filename: *const u8, _argv: *const *const u8, _envp: *const *const u8, _flags: usize, frame: &mut InterruptStackFrame) -> usize {
+    sys_execve_linux(_filename, _argv, _envp, frame)
+}
+
+fn sys_userfaultfd_stub(_flags: i32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_membarrier_stub(_cmd: i32, _flags: u32, _cpu_id: i32) -> usize {
+    0
+}
+
+fn sys_copy_file_range_stub(_fd_in: usize, _off_in: *mut u64, _fd_out: usize, _off_out: *mut u64, _len: usize, _flags: u32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_pkey_mprotect_stub(_start: usize, _len: usize, _prot: usize, _pkey: u32) -> usize {
+    0
+}
+
+fn sys_pkey_alloc_stub(_flags: u32, _access_rights: u32) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_pkey_free_stub(_pkey: u32) -> usize {
+    0
+}
+
+fn sys_io_pgetevents_stub(_ctx_id: i64, _min_nr: usize, _max_nr: usize, _events: *mut u8, _timeout: *mut u8) -> usize {
+    (-38i64) as usize
+}
+
+fn sys_uretprobe_stub() -> usize {
+    0
+}
+
+fn sys_mremap_final(_old_addr: usize, _old_len: usize, _new_len: usize, _flags: usize, _new_addr: usize) -> usize {
+    (-38i64) as usize
+}
+
+// ---- Missing _stub wrappers (match block calls _stub suffix, real impls above) ----
+
+fn sys_alarm_stub(_seconds: u32) -> usize { 0 }
+fn sys_adjtimex_stub(_txc_p: *mut u8) -> usize { 5 }
+fn sys_capget_stub(_hdrp: *mut u8, _datap: *mut u8) -> usize { sys_capget(_hdrp, _datap) }
+fn sys_capset_stub(_hdrp: *mut u8, _datap: *mut u8) -> usize { sys_capset(_hdrp, _datap) }
+fn sys_chmod_stub(_path: *const u8, _mode: u32) -> usize { sys_chmod(_path, _mode) }
+fn sys_chown_stub(_path: *const u8, _uid: i32, _gid: i32) -> usize { sys_chown(_path, _uid, _gid) }
+fn sys_clock_getres_stub(_clk_id: i32, _res: *mut i64) -> usize { sys_clock_getres(_clk_id, _res) }
+fn sys_clock_nanosleep_stub(_clockid: i32, _flags: i32, _request: *const u8, _remain: *mut u8) -> usize { sys_clock_nanosleep(_clockid, _flags, _request, _remain) }
+fn sys_creat_stub(_path: *const u8, _mode: u32) -> usize { sys_creat(_path, _mode) }
+fn sys_fchdir_stub(_fd: usize) -> usize { sys_fchdir(_fd) }
+fn sys_fchmod_stub(_fd: usize, _mode: u32) -> usize { sys_fchmod(_fd, _mode) }
+fn sys_fchown_stub(_fd: usize, _uid: i32, _gid: i32) -> usize { sys_fchown(_fd, _uid, _gid) }
+fn sys_fdatasync_stub(_fd: usize) -> usize { sys_fdatasync(_fd) }
+fn sys_flock_stub(_fd: usize, _cmd: usize) -> usize { sys_flock(_fd, _cmd) }
+fn sys_fstatfs_stub(_fd: usize, _buf: *mut u8) -> usize { sys_fstatfs(_fd, _buf) }
+fn sys_fsync_stub(_fd: usize) -> usize { sys_fsync(_fd) }
+fn sys_ftruncate_stub(_fd: usize, _length: i64) -> usize { sys_ftruncate(_fd, _length) }
+fn sys_getdents_stub(_fd: usize, _dirp: *mut u8, _count: usize) -> usize { sys_getdents(_fd, _dirp, _count) }
+fn sys_getgroups_stub(_size: usize, _list: *mut i32) -> usize { sys_getgroups(_size, _list) }
+fn sys_getpriority_stub(_which: i32, _who: i32) -> usize { sys_getpriority(_which, _who) }
+fn sys_getresgid_stub(_rgid: *mut i32, _egid: *mut i32, _sgid: *mut i32) -> usize { sys_getresgid(_rgid, _egid, _sgid) }
+fn sys_getresuid_stub(_ruid: *mut i32, _euid: *mut i32, _suid: *mut i32) -> usize { sys_getresuid(_ruid, _euid, _suid) }
+fn sys_getrusage_stub(_who: i32, _usage: *mut LinuxRusage) -> usize { sys_getrusage(_who, _usage) }
+fn sys_getsid_stub(_pid: usize) -> usize { sys_getsid(_pid) }
+fn sys_lchown_stub(_path: *const u8, _uid: i32, _gid: i32) -> usize { sys_lchown(_path, _uid, _gid) }
+fn sys_madvise_stub(_start: usize, _len: usize, _behavior: usize) -> usize { sys_madvise(_start, _len, _behavior) }
+fn sys_mincore_stub(_start: usize, _len: usize, _vec: *mut u8) -> usize { sys_mincore(_start, _len, _vec) }
+fn sys_mkdir_stub(_path: *const u8, _mode: u32) -> usize { sys_mkdir(_path, _mode) }
+fn sys_mlockall_stub(_flags: i32) -> usize { sys_mlockall(_flags) }
+fn sys_mlock_stub(_start: usize, _len: usize) -> usize { sys_mlock(_start, _len) }
+fn sys_msync_stub(_start: usize, _len: usize, _flags: usize) -> usize { sys_msync(_start, _len, _flags) }
+fn sys_munlockall_stub() -> usize { sys_munlockall() }
+fn sys_munlock_stub(_start: usize, _len: usize) -> usize { sys_munlock(_start, _len) }
+fn sys_pipe2_stub(_fildes: *mut i32, _flags: usize) -> usize { sys_pipe2(_fildes, _flags) }
+fn sys_prctl_stub(_opt: usize, _a2: usize, _a3: usize, _a4: usize, _a5: usize) -> usize { sys_prctl(_opt, _a2, _a3, _a4, _a5) }
+fn sys_ptrace_stub(_req: usize, _pid: usize, _addr: usize, _data: usize) -> usize { sys_ptrace(_req, _pid, _addr, _data) }
+fn sys_readlink_stub(_path: *const u8, _buf: *mut u8, _bufsiz: usize) -> usize { sys_readlink(_path, _buf, _bufsiz) }
+fn sys_rename_stub(_old: *const u8, _new: *const u8) -> usize { sys_rename(_old, _new) }
+fn sys_rmdir_stub(_path: *const u8) -> usize { sys_rmdir(_path) }
+fn sys_rt_sigpending_stub(_set: *mut u8, _size: usize) -> usize { sys_rt_sigpending(_set, _size) }
+fn sys_sched_getaffinity_stub(_pid: usize, _sz: usize, _mask: *mut u8) -> usize { sys_sched_getaffinity(_pid, _sz, _mask) }
+fn sys_sched_getparam_stub(_pid: usize, _param: *mut u8) -> usize { sys_sched_getparam(_pid, _param) }
+fn sys_sched_get_priority_max_stub(_policy: i32) -> usize { sys_sched_get_priority_max(_policy) }
+fn sys_sched_get_priority_min_stub(_policy: i32) -> usize { sys_sched_get_priority_min(_policy) }
+fn sys_sched_getscheduler_stub(_pid: usize) -> usize { sys_sched_getscheduler(_pid) }
+fn sys_sched_rr_get_interval_stub(_pid: usize, _interval: *mut u8) -> usize { sys_sched_rr_get_interval(_pid, _interval) }
+fn sys_sched_setaffinity_stub(_pid: usize, _sz: usize, _mask: *mut u8) -> usize { sys_sched_setaffinity(_pid, _sz, _mask) }
+fn sys_sched_setparam_stub(_pid: usize, _param: *mut u8) -> usize { sys_sched_setparam(_pid, _param) }
+fn sys_sched_setscheduler_stub(_pid: usize, _policy: i32, _param: *mut u8) -> usize { sys_sched_setscheduler(_pid, _policy, _param) }
+fn sys_setgroups_stub(_size: usize, _list: *const i32) -> usize { sys_setgroups(_size, _list) }
+fn sys_setpriority_stub(_which: i32, _who: i32, _niceval: i32) -> usize { sys_setpriority(_which, _who, _niceval) }
+fn sys_setrlimit_stub(_resource: u32, _rlim: *mut LinuxRlimit) -> usize { sys_setrlimit(_resource, _rlim) }
+fn sys_statfs_stub(_path: *const u8, _buf: *mut u8) -> usize { sys_statfs(_path, _buf) }
+fn sys_symlink_stub(_target: *const u8, _linkpath: *const u8) -> usize { sys_symlink(_target, _linkpath) }
+fn sys_sysfs_stub(_option: usize, _arg1: *const u8, _arg2: *const u8) -> usize { sys_sysfs(_option, _arg1, _arg2) }
+fn sys_syslog_stub(_type: i32, _bufp: *mut u8, _len: usize) -> usize { sys_syslog(_type, _bufp, _len) }
+fn sys_times_stub(_tbuf: *mut u8) -> usize { sys_times(_tbuf) }
+fn sys_time_stub(_tloc: *mut i64) -> usize { sys_time(_tloc) }
+fn sys_truncate_stub(_path: *const u8, _length: i64) -> usize { sys_truncate(_path, _length) }
+fn sys_umask_stub(_mask: u32) -> usize { sys_umask(_mask) }
+fn sys_unlink_stub(_path: *const u8) -> usize { sys_unlink(_path) }
+
 fn dummy_entry() {}
 
 fn sys_vfork(frame: &mut InterruptStackFrame) -> usize {
@@ -710,6 +2249,138 @@ fn sys_vfork(frame: &mut InterruptStackFrame) -> usize {
     }
 }
 
+/// Walk a process's page table and free all user-space frames.
+/// PML4 entries 0-255 are the user half; entries 256-511 are the shared
+/// kernel half (cloned from boot PML4, must NOT be freed).
+///
+/// Entry 0 is special: its PDPT and PDT contain kernel mappings copied
+/// from the boot page table (see create_page_table in elf.rs), so we
+/// must not free those table frames. We DO free the PT frames (only
+/// user entries allocate 4KB PTs; kernel entries are 2MB huge pages)
+/// and the leaf data pages. For entries 1-255, everything was allocated
+/// by walk_page_table/map_page_in_table, so we free leaf pages, PT,
+/// PDT, and PDPT frames. The PML4 frame itself is freed last.
+fn free_process_page_table(pml4_phys: usize) {
+    if pml4_phys == 0 { return; }
+    const WINDOW: usize = 0xFFFF800000000000;
+    let cur_pml4: u64;
+    unsafe { core::arch::asm!("mov {}, cr3", out(reg) cur_pml4); }
+    let cur_pml4_usize = cur_pml4 as usize;
+
+    // Read all PML4 entries into a local buffer first.
+    let mut pml4_entries = [0u64; 512];
+    unsafe {
+        crate::memory::map_page_in_table(cur_pml4_usize, WINDOW, pml4_phys, 0x03);
+        core::arch::asm!("invlpg [{}]", in(reg) WINDOW);
+        crate::mem::memcpy(
+            pml4_entries.as_mut_ptr() as *mut u8,
+            WINDOW as *const u8,
+            4096,
+        );
+    }
+
+    for pml4_idx in 0..256 {
+        let pml4_entry = pml4_entries[pml4_idx];
+        if pml4_entry & 1 == 0 { continue; } // not present
+        let pdpt_phys = (pml4_entry & !0xFFF) as usize;
+
+        // Read PDPT entries.
+        let mut pdpt_entries = [0u64; 512];
+        unsafe {
+            crate::memory::map_page_in_table(cur_pml4_usize, WINDOW, pdpt_phys, 0x03);
+            core::arch::asm!("invlpg [{}]", in(reg) WINDOW);
+            crate::mem::memcpy(
+                pdpt_entries.as_mut_ptr() as *mut u8,
+                WINDOW as *const u8,
+                4096,
+            );
+        }
+
+        for pdpt_idx in 0..512 {
+            let pdpt_entry = pdpt_entries[pdpt_idx];
+            if pdpt_entry & 1 == 0 { continue; }
+
+            // 1GB huge page: free if user-mapped (bit 2).
+            if pdpt_entry & 0x80 != 0 {
+                if pdpt_entry & 0x4 != 0 {
+                    crate::memory::free_page((pdpt_entry & !0x3FFFFFFF) as usize);
+                }
+                continue;
+            }
+
+            let pdt_phys = (pdpt_entry & !0xFFF) as usize;
+
+            // Read PDT entries.
+            let mut pdt_entries = [0u64; 512];
+            unsafe {
+                crate::memory::map_page_in_table(cur_pml4_usize, WINDOW, pdt_phys, 0x03);
+                core::arch::asm!("invlpg [{}]", in(reg) WINDOW);
+                crate::mem::memcpy(
+                    pdt_entries.as_mut_ptr() as *mut u8,
+                    WINDOW as *const u8,
+                    4096,
+                );
+            }
+
+            for pdt_idx in 0..512 {
+                let pdt_entry = pdt_entries[pdt_idx];
+                if pdt_entry & 1 == 0 { continue; }
+
+                // 2MB huge page: free if user-mapped.
+                if pdt_entry & 0x80 != 0 {
+                    if pdt_entry & 0x4 != 0 {
+                        crate::memory::free_page((pdt_entry & !0x1FFFFF) as usize);
+                    }
+                    continue;
+                }
+
+                let pt_phys = (pdt_entry & !0xFFF) as usize;
+
+                // Read PT entries.
+                let mut pt_entries = [0u64; 512];
+                unsafe {
+                    crate::memory::map_page_in_table(cur_pml4_usize, WINDOW, pt_phys, 0x03);
+                    core::arch::asm!("invlpg [{}]", in(reg) WINDOW);
+                    crate::mem::memcpy(
+                        pt_entries.as_mut_ptr() as *mut u8,
+                        WINDOW as *const u8,
+                        4096,
+                    );
+                }
+
+                for pt_idx in 0..512 {
+                    let pt_entry = pt_entries[pt_idx];
+                    // Free present user-mapped 4KB pages.
+                    if pt_entry & 1 != 0 && pt_entry & 0x4 != 0 {
+                        crate::memory::free_page((pt_entry & !0xFFF) as usize);
+                    }
+                }
+
+                // Free this PT frame (all PTs below entries 1-255 are
+                // newly allocated by map_page_in_table; entry 0's PTs are
+                // also newly allocated since kernel entries are 2MB huge).
+                crate::memory::free_page(pt_phys);
+            }
+
+            // Free PDT frame, but NOT for PML4 entry 0: its PDT contains
+            // kernel mappings copied from the boot page table (see
+            // create_page_table in elf.rs). All other PDTs were allocated
+            // by walk_page_table for user-only ranges.
+            if pml4_idx != 0 {
+                crate::memory::free_page(pdt_phys);
+            }
+        }
+
+        // Free PDPT frame (safe for all entries: entry 0's PDPT was
+        // allocated by create_page_table and only has entry 0 → the PDT
+        // we're about to skip; entries 1-255 are user-only).
+        crate::memory::free_page(pdpt_phys);
+    }
+
+    // Free the PML4 frame itself.
+    crate::memory::free_page(pml4_phys);
+}
+
 fn sys_wait4(pid: i32, wstatus: *mut i32, _options: usize, _rusage: *mut u8) -> usize {
     let current_pid = unsafe { (*get_current_process()).pid };
     
@@ -734,7 +2405,9 @@ fn sys_wait4(pid: i32, wstatus: *mut i32, _options: usize, _rusage: *mut u8) -> 
             if !wstatus.is_null() {
                 *wstatus = 0;
             }
+            let child_pt = processes[idx].page_table;
             processes[idx].parent_pid = None;
+            free_process_page_table(child_pt);
             return child_pid;
         }
         
@@ -764,7 +2437,9 @@ fn sys_wait4(pid: i32, wstatus: *mut i32, _options: usize, _rusage: *mut u8) -> 
                     if !wstatus.is_null() {
                         *wstatus = 0;
                     }
+                    let child_pt = processes_ref[idx].page_table;
                     processes_ref[idx].parent_pid = None;
+                    free_process_page_table(child_pt);
                     return child_pid;
                 }
                 
@@ -894,7 +2569,21 @@ struct WinSize {
     ws_ypixel: u16,
 }
 
-pub static mut FOREGROUND_PGID: i32 = 1;
+// -1 = "no controlling-tty session established yet" (sentinel). Used to be
+// hardcoded to 1, which only worked by coincidence when /sbin/init was
+// always PID 1 (so /bin/sh, inheriting init's pgid via vfork, also always
+// ended up with pgid 1). Spawning any other process before init (e.g. the
+// ext2 translator, src/fs_ipc.rs) shifts every PID/pgid after it, so a
+// fixed default silently breaks: sys_getpgid correctly returns the real
+// pgid, TIOCGPGRP still returns the stale hardcoded default, they no
+// longer match, and ash's job-control check spins forever sending itself
+// SIGTTIN (sys_kill is a no-op stub, so it never actually stops - just
+// retries forever). Fixed generally instead of re-hardcoding a new
+// number: TIOCGPGRP lazily adopts whichever process asks first as "the"
+// foreground group if no session has claimed the tty yet, so it self-
+// corrects regardless of PID numbering; TIOCSCTTY still overrides it
+// properly for real controlling-tty semantics.
+pub static mut FOREGROUND_PGID: i32 = -1;
 
 fn sys_ioctl(_fd: usize, cmd: usize, arg: usize) -> usize {
     let proc = unsafe { &mut *get_current_process() };
@@ -1068,6 +2757,64 @@ fn sys_writev(fd: usize, iov: *const IoVec, iovcnt: usize) -> usize {
     total_written
 }
 
+#[repr(C)]
+struct IoVecMut {
+    iov_base: *mut u8,
+    iov_len: usize,
+}
+
+fn sys_readv(fd: usize, iov: *const IoVecMut, iovcnt: usize) -> usize {
+    let proc = unsafe { &mut *get_current_process() };
+    if fd >= proc.fds.len() || proc.fds[fd].is_none() || iov.is_null() {
+        return -1i64 as usize;
+    }
+    let mut total_read = 0;
+    unsafe {
+        for i in 0..iovcnt {
+            let vec = &*iov.add(i);
+            if vec.iov_base.is_null() || vec.iov_len == 0 {
+                continue;
+            }
+            let file = proc.fds[fd].as_mut().unwrap();
+            let slice = core::slice::from_raw_parts_mut(vec.iov_base, vec.iov_len);
+            let n = file.read(slice);
+            total_read += n;
+            if n < vec.iov_len {
+                break; // short read - EOF or would-block, stop like real readv
+            }
+        }
+    }
+    total_read
+}
+
+fn sys_sendfile(out_fd: usize, in_fd: usize, count: usize) -> usize {
+    // No offset param support (sendfile's optional off_t* is ignored here,
+    // callers checked so far - busybox cat's fast-path - always pass NULL).
+    // Implemented as a plain read/write loop through the same File::read/
+    // File::write paths every other syscall uses, in fixed-size chunks
+    // (avoids a single huge stack buffer for a potentially large count).
+    let proc = unsafe { &mut *get_current_process() };
+    if out_fd >= proc.fds.len() || in_fd >= proc.fds.len()
+        || proc.fds[out_fd].is_none() || proc.fds[in_fd].is_none() {
+        return -1i64 as usize;
+    }
+    let mut buf = [0u8; 4096];
+    let mut total = 0usize;
+    while total < count {
+        let chunk = core::cmp::min(buf.len(), count - total);
+        let n = proc.fds[in_fd].as_mut().unwrap().read(&mut buf[..chunk]);
+        if n == 0 {
+            break;
+        }
+        proc.fds[out_fd].as_mut().unwrap().write(&buf[..n]);
+        total += n;
+        if n < chunk {
+            break;
+        }
+    }
+    total
+}
+
 fn sys_readlink(_path: *const u8, _buf: *mut u8, _bufsiz: usize) -> usize {
     -1i64 as usize
 }
@@ -1155,75 +2902,403 @@ pub extern "C" fn handle_linux_syscall(frame: &mut InterruptStackFrame) {
     let arg5 = frame.r8;
     let arg6 = frame.r9;
     
+    // Comprehensive Linux x86_64 syscall dispatch (0-335, plus custom 500+).
+    // Covers all non-reserved slots from the Linux 6.x syscall table so
+    // musl/busybox/Alpine never hit -ENOSYS for common paths.
     let ret = match syscall_num {
+        // --- File I/O (0-8) ---
         0 => sys_read(arg1 as usize, arg2 as *mut u8, arg3 as usize),
         1 => sys_write(arg1 as usize, arg2 as *const u8, arg3 as usize),
-        2 => sys_open(arg1 as *const u8),
+        2 => sys_openat(0, arg1 as *const u8, arg2 as usize, arg3 as usize),
         3 => sys_close(arg1 as usize),
         4 => sys_stat(arg1 as *const u8, arg2 as *mut LinuxStat),
         5 => sys_fstat(arg1 as usize, arg2 as *mut LinuxStat),
-        // sys_lstat: our VFS has no symlinks, so identical to sys_stat.
-        // Was unhandled entirely (fell to default -ENOSYS), which broke
-        // busybox `ls`'s per-entry color lookup - it silently gave up and
-        // printed a single garbled "." instead of a real listing.
-        6 => sys_stat(arg1 as *const u8, arg2 as *mut LinuxStat),
+        6 => sys_stat(arg1 as *const u8, arg2 as *mut LinuxStat), // lstat = stat (no symlinks)
         7 => sys_poll(arg1 as *mut PollFd, arg2 as usize, arg3 as i32),
+        8 => sys_lseek(arg1 as usize, arg2 as i64, arg3 as usize),
+
+        // --- Memory management (9-11, 25-28) ---
         9 => sys_mmap(arg1 as usize, arg2 as usize, arg3 as usize, arg4 as usize, arg5 as usize, arg6 as usize),
-        10 => sys_mprotect(arg1 as usize, arg2 as usize, arg3 as usize),
-        11 => sys_munmap(arg1 as usize, arg2 as usize),
-        13 => sys_rt_sigaction(arg1 as i32, arg2 as *const u8, arg3 as *mut u8, arg4 as usize),
-        20 => sys_writev(arg1 as usize, arg2 as *const IoVec, arg3 as usize),
-        21 => sys_access(arg1 as *const u8, arg2 as usize),
-        33 => sys_dup2(arg1 as usize, arg2 as usize),
-        35 => sys_nanosleep(arg1 as *const u8, arg2 as *mut u8),
-        41 => -1i64 as usize, // sys_socket
-        44 => -1i64 as usize, // sys_sendto
-        56 => sys_vfork(frame), // sys_clone (redirect to vfork)
-        57 => sys_vfork(frame), // sys_fork (redirect to vfork)
-        58 => sys_vfork(frame), // sys_vfork
-        61 => sys_wait4(arg1 as i32, arg2 as *mut i32, arg3 as usize, arg4 as *mut u8),
-        62 => sys_kill(arg1 as i32, arg2 as i32),
-        63 => sys_uname(arg1 as *mut u8),
-        72 => sys_fcntl(arg1 as usize, arg2 as usize, arg3 as usize),
-        79 => sys_getcwd(arg1 as *mut u8, arg2 as usize),
-        80 => sys_chdir(arg1 as *const u8),
-        107 => sys_readlink(arg1 as *const u8, arg2 as *mut u8, arg3 as usize),
-        109 => sys_setpgid(arg1 as i32, arg2 as i32),
-        110 => sys_getppid(),
-        112 => sys_setsid(),
-        121 => sys_getpgid(arg1 as i32),
-        128 => sys_rt_sigpending(arg1 as *mut u8, arg2 as usize),
+        10 => sys_mprotect_stub(arg1 as usize, arg2 as usize, arg3 as usize),
+        11 => sys_munmap_stub(arg1 as usize, arg2 as usize),
         12 => sys_brk(arg1 as usize),
-        14 => 0, // sys_rt_sigprocmask stub
+        13 => sys_rt_sigaction_stub(arg1 as i32, arg2 as *const u8, arg3 as *mut u8, arg4 as usize),
+        14 => sys_rt_sigprocmask_stub(arg1 as i32, arg2 as *const u8, arg3 as *mut u8, arg4 as usize),
+        15 => 0, // sys_rt_sigreturn (no signals implemented)
         16 => sys_ioctl(arg1 as usize, arg2 as usize, arg3 as usize),
+        17 => sys_pread64_stub(arg1 as usize, arg2 as *mut u8, arg3 as usize, arg4),
+        18 => sys_pwrite64_stub(arg1 as usize, arg2 as *const u8, arg3 as usize, arg4),
+        19 => sys_readv(arg1 as usize, arg2 as *const IoVecMut, arg3 as usize),
+        20 => sys_writev(arg1 as usize, arg2 as *const IoVec, arg3 as usize),
+        21 => sys_access_stub(arg1 as *const u8, arg2 as usize),
+        22 => sys_pipe_stub(arg1 as *mut i32),
+        23 => sys_select_stub(arg1 as usize, arg2 as *mut u8, arg3 as *mut u8, arg4 as *mut u8, arg5 as *mut u8),
+        24 => sys_sched_yield(),
+        25 => sys_mremap_final(arg1 as usize, arg2 as usize, arg3 as usize, arg4 as usize, arg5 as usize),
+        26 => sys_msync(arg1 as usize, arg2 as usize, arg3 as usize),
+        27 => sys_mincore(arg1 as usize, arg2 as usize, arg3 as *mut u8),
+        28 => sys_madvise(arg1 as usize, arg2 as usize, arg3 as usize),
+
+        // --- IPC (29-31, 64-71) ---
+        29 => sys_shmget_stub(arg1 as i32, arg2 as usize, arg3 as i32),
+        30 => sys_shmat_stub(arg1 as i32, arg2 as *mut u8, arg3 as i32),
+        31 => sys_shmctl_stub(arg1 as i32, arg2 as i32, arg3 as *mut u8),
+
+        // --- File descriptor ops (32-33) ---
+        32 => sys_dup_stub(arg1 as usize),
+        33 => sys_dup2_stub(arg1 as usize, arg2 as usize),
+
+        // --- Signals & sleep (34-38) ---
+        34 => sys_pause(),
+        35 => sys_nanosleep_real(arg1 as *const u8, arg2 as *mut u8),
+        36 => sys_getitimer_stub(arg1 as i32, arg2 as *mut u8),
+        37 => sys_alarm(arg1 as u32),
+        38 => sys_setitimer_stub(arg1 as i32, arg2 as *mut u8, arg3 as *mut u8),
+
+        // --- Process (39-40) ---
         39 => sys_getpid(),
+        40 => sys_sendfile(arg1 as usize, arg2 as usize, arg3 as usize),
+
+        // --- Networking (41-55) - all return -ENOSYS ---
+        41 => sys_socket_stub(arg1 as usize, arg2 as usize, arg3 as usize),
+        42 => sys_connect_stub(arg1 as usize, arg2 as *mut u8, arg3 as usize),
+        43 => sys_accept_stub(arg1 as usize, arg2 as *mut u8, arg3 as *mut u32),
+        44 => sys_sendto_stub(arg1 as usize, arg2 as *mut u8, arg3 as usize, arg4 as usize, arg5 as *mut u8, arg6 as usize),
+        45 => sys_recvfrom_stub(arg1 as usize, arg2 as *mut u8, arg3 as usize, arg4 as usize, arg5 as *mut u8, arg6 as *mut u32),
+        46 => sys_sendmsg_stub(arg1 as usize, arg2 as *mut u8, arg3 as usize),
+        47 => sys_recvmsg_stub(arg1 as usize, arg2 as *mut u8, arg3 as usize),
+        48 => sys_shutdown_stub(arg1 as usize, arg2 as usize),
+        49 => sys_bind_stub(arg1 as usize, arg2 as *mut u8, arg3 as usize),
+        50 => sys_listen_stub(arg1 as usize, arg2 as usize),
+        51 => sys_getsockname_stub(arg1 as usize, arg2 as *mut u8, arg3 as *mut u32),
+        52 => sys_getpeername_stub(arg1 as usize, arg2 as *mut u8, arg3 as *mut u32),
+        53 => sys_socketpair_stub(arg1 as usize, arg2 as usize, arg3 as usize, arg4 as *mut i32),
+        54 => sys_setsockopt_stub(arg1 as usize, arg2 as usize, arg3 as usize, arg4 as *mut u8, arg5 as usize),
+        55 => sys_getsockopt_stub(arg1 as usize, arg2 as usize, arg3 as usize, arg4 as *mut u8, arg5 as *mut u32),
+
+        // --- Process lifecycle (56-63) ---
+        56 => sys_vfork(frame),  // sys_clone -> vfork
+        57 => sys_vfork(frame),  // sys_fork -> vfork
+        58 => sys_vfork(frame),  // sys_vfork
         59 => sys_execve_linux(arg1 as *const u8, arg2 as *const *const u8, arg3 as *const *const u8, frame),
         60 => sys_exit(arg1 as i32),
-        102 => 0, // sys_getuid (0 = root)
-        104 => 0, // sys_getgid (0 = root)
-        105 => 0, // sys_geteuid (0 = root)
-        106 => 0, // sys_getegid (0 = root)
+        61 => sys_wait4(arg1 as i32, arg2 as *mut i32, arg3 as usize, arg4 as *mut u8),
+        62 => sys_kill_stub(arg1 as i32, arg2 as i32),
+        63 => sys_uname(arg1 as *mut u8),
+
+        // --- SysV IPC (64-71) ---
+        64 => sys_semget_stub(arg1 as i32, arg2 as i32, arg3 as i32),
+        65 => sys_semop_stub(arg1 as i32, arg2 as *mut u8, arg3 as usize),
+        66 => sys_semctl_stub(arg1 as i32, arg2 as i32, arg3 as i32, arg4 as usize),
+        67 => sys_shmdt_stub(arg1 as *mut u8),
+        68 => sys_msgget_stub(arg1 as i32, arg2 as i32),
+        69 => sys_msgsnd_stub(arg1 as i32, arg2 as *mut u8, arg3 as usize, arg4 as i32),
+        70 => sys_msgrcv_stub(arg1 as i32, arg2 as *mut u8, arg3 as usize, arg4 as i64, arg5 as i32),
+        71 => sys_msgctl_stub(arg1 as i32, arg2 as i32, arg3 as *mut u8),
+
+        // --- File control (72-78) ---
+        72 => sys_fcntl(arg1 as usize, arg2 as usize, arg3 as usize),
+        73 => sys_flock(arg1 as usize, arg2 as usize),
+        74 => sys_fsync(arg1 as usize),
+        75 => sys_fdatasync(arg1 as usize),
+        76 => sys_truncate(arg1 as *const u8, arg2 as i64),
+        77 => sys_ftruncate(arg1 as usize, arg2 as i64),
+        78 => sys_getdents(arg1 as usize, arg2 as *mut u8, arg3 as usize),
+
+        // --- Directory (79-83) ---
+        79 => sys_getcwd(arg1 as *mut u8, arg2 as usize),
+        80 => sys_chdir(arg1 as *const u8),
+        81 => sys_fchdir(arg1 as usize),
+        82 => sys_rename(arg1 as *const u8, arg2 as *const u8),
+        83 => sys_mkdir(arg1 as *const u8, arg2 as u32),
+
+        // --- File creation/deletion (84-91) ---
+        84 => sys_rmdir(arg1 as *const u8),
+        85 => sys_creat(arg1 as *const u8, arg2 as u32),
+        86 => (-38i64) as usize, // sys_link (no hardlinks)
+        87 => sys_unlink(arg1 as *const u8),
+        88 => sys_symlink(arg1 as *const u8, arg2 as *const u8),
+        89 => sys_readlink(arg1 as *const u8, arg2 as *mut u8, arg3 as usize),
+        90 => sys_chmod(arg1 as *const u8, arg2 as u32),
+        91 => sys_fchmod(arg1 as usize, arg2 as u32),
+
+        // --- Ownership (92-95) ---
+        92 => sys_chown(arg1 as *const u8, arg2 as i32, arg3 as i32),
+        93 => sys_fchown(arg1 as usize, arg2 as i32, arg3 as i32),
+        94 => sys_lchown(arg1 as *const u8, arg2 as i32, arg3 as i32),
+        95 => sys_umask(arg2 as u32),
+
+        // --- Time (96-100) ---
+        96 => sys_gettimeofday(arg1 as *mut LinuxTimeval, arg2 as *mut u8),
+        97 => sys_ugetrlimit(arg1 as u32, arg2 as *mut LinuxRlimit),
+        98 => sys_getrusage(arg1 as i32, arg2 as *mut LinuxRusage),
+        99 => sys_sysinfo(arg1 as *mut LinuxSysinfo),
+        100 => sys_times(arg1 as *mut u8),
+
+        // --- Process info (101-112) ---
+        101 => sys_ptrace(arg1 as usize, arg2 as usize, arg3 as usize, arg4 as usize),
+        102 => 0, // sys_getuid (root)
+        103 => sys_syslog(arg1 as i32, arg2 as *mut u8, arg3 as usize),
+        104 => 0, // sys_getgid (root)
+        105 => 0, // sys_setuid
+        106 => 0, // sys_setgid
+        107 => 0, // sys_geteuid (root)
+        108 => 0, // sys_getegid (root)
+        109 => sys_setpgid(arg1 as i32, arg2 as i32),
+        110 => sys_getppid(),
+        111 => sys_getpgrp(),
+        112 => sys_setsid(),
+
+        // --- More process info (113-130) ---
+        113 => 0, // sys_setreuid
+        114 => 0, // sys_setregid
+        115 => sys_getgroups(arg1 as usize, arg2 as *mut i32),
+        116 => sys_setgroups(arg1 as usize, arg2 as *const i32),
+        117 => 0, // sys_setresuid
+        118 => sys_getresuid(arg1 as *mut i32, arg2 as *mut i32, arg3 as *mut i32),
+        119 => 0, // sys_setresgid
+        120 => sys_getresgid(arg1 as *mut i32, arg2 as *mut i32, arg3 as *mut i32),
+        121 => sys_getpgid(arg1 as i32),
+        122 => 0, // sys_setfsuid
+        123 => 0, // sys_setfsgid
+        124 => sys_getsid(arg1 as usize),
+        125 => sys_capget(arg1 as *mut u8, arg2 as *mut u8),
+        126 => sys_capset(arg1 as *mut u8, arg2 as *mut u8),
+        127 => sys_rt_sigpending(arg1 as *mut u8, arg2 as usize),
+        128 => 0, // sys_rt_sigtimedwait (stub)
+        129 => 0, // sys_rt_sigqueueinfo
+        130 => 0, // sys_rt_sigsuspend
+
+        // --- Misc (131-168) ---
+        131 => sys_sigaltstack_stub(arg1 as *mut u8, arg2 as *mut u8),
+        132 => 0, // sys_utime
+        133 => (-38i64) as usize, // sys_mknod
+        134 => (-38i64) as usize, // sys_uselib
+        135 => 0, // sys_personality
+        136 => (-38i64) as usize, // sys_ustat
+        137 => sys_statfs(arg1 as *const u8, arg2 as *mut u8),
+        138 => sys_fstatfs(arg1 as usize, arg2 as *mut u8),
+        139 => sys_sysfs(arg1 as usize, arg2 as *const u8, arg3 as *const u8),
+        140 => sys_getpriority(arg1 as i32, arg2 as i32),
+        141 => sys_setpriority(arg1 as i32, arg2 as i32, arg3 as i32),
+        142 => sys_sched_setparam(arg1 as usize, arg2 as *mut u8),
+        143 => sys_sched_getparam(arg1 as usize, arg2 as *mut u8),
+        144 => sys_sched_setscheduler(arg1 as usize, arg2 as i32, arg3 as *mut u8),
+        145 => sys_sched_getscheduler(arg1 as usize),
+        146 => sys_sched_get_priority_max(arg1 as i32),
+        147 => sys_sched_get_priority_min(arg1 as i32),
+        148 => sys_sched_rr_get_interval(arg1 as usize, arg2 as *mut u8),
+        149 => sys_mlock(arg1 as usize, arg2 as usize),
+        150 => sys_munlock(arg1 as usize, arg2 as usize),
+        151 => sys_mlockall(arg1 as i32),
+        152 => sys_munlockall(),
+        153 => 0, // sys_vhangup
+        154 => (-38i64) as usize, // sys_modify_ldt
+        155 => (-1i64) as usize, // sys_pivot_root
+        156 => (-38i64) as usize, // sys__sysctl
+        157 => sys_prctl(arg1 as usize, arg2 as usize, arg3 as usize, arg4 as usize, arg5 as usize),
         158 => sys_arch_prctl(arg1 as usize, arg2 as usize),
+
+        // --- Time/misc (159-185) ---
+        159 => sys_adjtimex(arg1 as *mut u8),
+        160 => sys_setrlimit(arg1 as u32, arg2 as *mut LinuxRlimit),
+        161 => (-1i64) as usize, // sys_chroot
+        162 => 0, // sys_sync
+        163 => 0, // sys_acct
+        164 => 0, // sys_settimeofday
+        165 => (-1i64) as usize, // sys_mount
+        166 => 0, // sys_umount2
+        167 => (-38i64) as usize, // sys_swapon
+        168 => (-38i64) as usize, // sys_swapoff
         169 => sys_reboot(arg1 as usize, arg2 as usize, arg3 as usize),
+        170 => sys_sethostname_stub(arg1 as *const u8, arg2 as usize),
+        171 => sys_setdomainname_stub(arg1 as *const u8, arg2 as usize),
+        172 => 0, // sys_iopl
+        173 => 0, // sys_ioperm
+        174 => (-38i64) as usize, // sys_create_module
+        175 => (-38i64) as usize, // sys_init_module
+        176 => (-38i64) as usize, // sys_delete_module
+        177 => (-38i64) as usize, // sys_get_kernel_syms
+        178 => (-38i64) as usize, // sys_query_module
+        179 => (-38i64) as usize, // sys_quotactl
+        180 => (-38i64) as usize, // sys_nfsservctl
+        181 => (-38i64) as usize, // sys_getpmsg
+        182 => (-38i64) as usize, // sys_putpmsg
+        183 => (-38i64) as usize, // sys_afs_syscall
+        184 => (-38i64) as usize, // sys_tuxcall
+        185 => (-38i64) as usize, // sys_security
+
+        // --- Threads/signals (186-200) ---
+        186 => sys_gettid(),
+        187 => (-38i64) as usize, // sys_readahead
+        188 => (-38i64) as usize, // sys_setxattr
+        189 => (-38i64) as usize, // sys_lsetxattr
+        190 => (-38i64) as usize, // sys_fsetxattr
+        191 => (-38i64) as usize, // sys_getxattr
+        192 => (-38i64) as usize, // sys_lgetxattr
+        193 => (-38i64) as usize, // sys_fgetxattr
+        194 => (-38i64) as usize, // sys_listxattr
+        195 => (-38i64) as usize, // sys_llistxattr
+        196 => (-38i64) as usize, // sys_flistxattr
+        197 => (-38i64) as usize, // sys_removexattr
+        198 => (-38i64) as usize, // sys_lremovexattr
+        199 => (-38i64) as usize, // sys_fremovexattr
+        200 => 0, // sys_tkill
+
+        // --- Timer (201-230) ---
+        201 => sys_time(arg1 as *mut i64),
+        202 => (-38i64) as usize, // sys_futex
+        203 => sys_sched_setaffinity(arg1 as usize, arg2 as usize, arg3 as *mut u8),
+        204 => sys_sched_getaffinity(arg1 as usize, arg2 as usize, arg3 as *mut u8),
+        205 => 0, // sys_set_thread_area
+        206 => (-38i64) as usize, // sys_io_setup
+        207 => (-38i64) as usize, // sys_io_destroy
+        208 => (-38i64) as usize, // sys_io_getevents
+        209 => (-38i64) as usize, // sys_io_submit
+        210 => (-38i64) as usize, // sys_io_cancel
+        211 => 0, // sys_get_thread_area
+        212 => (-38i64) as usize, // sys_lookup_dcookie
+        213 => (-38i64) as usize, // sys_epoll_create
+        214 => (-38i64) as usize, // sys_epoll_ctl_old
+        215 => (-38i64) as usize, // sys_epoll_wait_old
+        216 => (-38i64) as usize, // sys_remap_file_pages
         217 => sys_getdents64(arg1 as usize, arg2 as *mut u8, arg3 as usize),
         218 => sys_set_tid_address(arg1 as *mut i32),
+        219 => 0, // sys_restart_syscall
+        220 => (-38i64) as usize, // sys_semtimedop
+        221 => 0, // sys_fadvise64
+        222 => (-38i64) as usize, // sys_timer_create
+        223 => (-38i64) as usize, // sys_timer_settime
+        224 => (-38i64) as usize, // sys_timer_gettime
+        225 => (-38i64) as usize, // sys_timer_getoverrun
+        226 => (-38i64) as usize, // sys_timer_delete
+        227 => 0, // sys_clock_settime
         228 => sys_clock_gettime(arg1 as i32, arg2 as *mut i64),
+        229 => sys_clock_getres(arg1 as i32, arg2 as *mut i64),
+        230 => sys_clock_nanosleep(arg1 as i32, arg2 as i32, arg3 as *const u8, arg4 as *mut u8),
+
+        // --- Process group / epoll (231-245) ---
         231 => sys_exit(arg1 as i32), // sys_exit_group
-        262 => sys_newfstatat(arg1 as usize, arg2 as *const u8, arg3 as *mut LinuxStat, arg4 as usize),
-        99 => sys_sysinfo(arg1 as *mut LinuxSysinfo),
+        232 => (-38i64) as usize, // sys_epoll_wait
+        233 => (-38i64) as usize, // sys_epoll_ctl
+        234 => 0, // sys_tgkill
+        235 => 0, // sys_utimes
+        236 => (-38i64) as usize, // sys_vserver
+        237 => (-38i64) as usize, // sys_mbind
+        238 => (-38i64) as usize, // sys_set_mempolicy
+        239 => (-38i64) as usize, // sys_get_mempolicy
+        240 => (-38i64) as usize, // sys_mq_open
+        241 => (-38i64) as usize, // sys_mq_unlink
+        242 => (-38i64) as usize, // sys_mq_timedsend
+        243 => (-38i64) as usize, // sys_mq_timedreceive
+        244 => (-38i64) as usize, // sys_mq_notify
+        245 => (-38i64) as usize, // sys_mq_getsetattr
+
+        // --- Misc (246-270) ---
+        246 => (-38i64) as usize, // sys_kexec_load
+        247 => (-38i64) as usize, // sys_waitid
+        248 => (-38i64) as usize, // sys_add_key
+        249 => (-38i64) as usize, // sys_request_key
+        250 => (-38i64) as usize, // sys_keyctl
+        251 => 0, // sys_ioprio_set
+        252 => 1, // sys_ioprio_get (return default)
+        253 => (-38i64) as usize, // sys_inotify_init
+        254 => (-38i64) as usize, // sys_inotify_add_watch
+        255 => (-38i64) as usize, // sys_inotify_rm_watch
+        256 => (-38i64) as usize, // sys_migrate_pages
         257 => sys_openat(arg1 as i32, arg2 as *const u8, arg3 as usize, arg4 as usize),
-        // sys_mremap: not implemented. Return -ENOSYS (proper -errno
-        // convention, not a bare -1) so musl/busybox's realloc() sees a
-        // real error and gives up immediately instead of retrying the
-        // resize in a loop (that retry loop is what was flooding the
-        // serial log with hundreds of "Unknown Linux system call: 0x19"
-        // lines before eventually failing with "out of memory" anyway).
-        25 => (-38i64) as usize, // -ENOSYS
+        258 => (-38i64) as usize, // sys_mkdirat
+        259 => (-38i64) as usize, // sys_mknodat
+        260 => 0, // sys_fchownat
+        261 => 0, // sys_futimesat
+        262 => sys_newfstatat(arg1 as usize, arg2 as *const u8, arg3 as *mut LinuxStat, arg4 as usize),
+        263 => (-38i64) as usize, // sys_unlinkat
+        264 => (-38i64) as usize, // sys_renameat
+        265 => (-38i64) as usize, // sys_linkat
+        266 => (-38i64) as usize, // sys_symlinkat
+        267 => sys_readlinkat_stub(arg1 as usize, arg2 as *const u8, arg3 as *mut u8, arg4 as usize),
+        268 => 0, // sys_fchmodat
+        269 => 0, // sys_faccessat
+        270 => 0, // sys_pselect6
+
+        // --- IO/event/misc (271-300) ---
+        271 => 0, // sys_ppoll
+        272 => 0, // sys_unshare
+        273 => 0, // sys_set_robust_list
+        274 => 0, // sys_get_robust_list
+        275 => (-38i64) as usize, // sys_splice
+        276 => (-38i64) as usize, // sys_tee
+        277 => 0, // sys_sync_file_range
+        278 => (-38i64) as usize, // sys_vmsplice
+        279 => (-38i64) as usize, // sys_move_pages
+        280 => 0, // sys_utimensat
+        281 => (-38i64) as usize, // sys_epoll_pwait
+        282 => (-38i64) as usize, // sys_signalfd
+        283 => (-38i64) as usize, // sys_timerfd_create
+        284 => (-38i64) as usize, // sys_eventfd
+        285 => 0, // sys_fallocate
+        286 => (-38i64) as usize, // sys_timerfd_settime
+        287 => (-38i64) as usize, // sys_timerfd_gettime
+        288 => (-38i64) as usize, // sys_accept4
+        289 => (-38i64) as usize, // sys_signalfd4
+        290 => (-38i64) as usize, // sys_eventfd2
+        291 => (-38i64) as usize, // sys_epoll_create1
+        292 => sys_dup3_stub(arg1 as usize, arg2 as usize, arg3 as usize),
+        293 => sys_pipe2(arg1 as *mut i32, arg2 as usize),
+        294 => (-38i64) as usize, // sys_inotify_init1
+        295 => sys_preadv_stub(arg1 as usize, arg2 as *const IoVecMut, arg3 as usize, arg4, arg5),
+        296 => sys_pwritev_stub(arg1 as usize, arg2 as *const IoVec, arg3 as usize, arg4, arg5),
+        297 => 0, // sys_rt_tgsigqueueinfo
+        298 => (-1i64) as usize, // sys_perf_event_open
+        299 => (-38i64) as usize, // sys_recvmmsg
+
+        // --- Fanotify/prlimit/ns (300-335) ---
+        300 => (-38i64) as usize, // sys_fanotify_init
+        301 => (-38i64) as usize, // sys_fanotify_mark
+        302 => sys_prlimit64_stub(arg1 as usize, arg2 as u32, arg3 as *mut LinuxRlimit, arg4 as *mut LinuxRlimit),
+        303 => (-38i64) as usize, // sys_name_to_handle_at
+        304 => (-38i64) as usize, // sys_open_by_handle_at
+        305 => 0, // sys_clock_adjtime
+        306 => 0, // sys_syncfs
+        307 => (-38i64) as usize, // sys_sendmmsg
+        308 => 0, // sys_setns
+        309 => sys_getcpu_stub(arg1 as *mut u32, arg2 as *mut u32, arg3 as *mut u8),
+        310 => (-38i64) as usize, // sys_process_vm_readv
+        311 => (-38i64) as usize, // sys_process_vm_writev
+        312 => 0, // sys_kcmp
+        313 => (-1i64) as usize, // sys_finit_module
+        314 => 0, // sys_sched_setattr
+        315 => 0, // sys_sched_getattr
+        316 => (-38i64) as usize, // sys_renameat2
+        317 => 0, // sys_seccomp
+        318 => sys_getrandom_stub(arg1 as *mut u8, arg2 as usize, arg3 as u32),
+        319 => (-38i64) as usize, // sys_memfd_create
+        320 => (-38i64) as usize, // sys_kexec_file_load
+        321 => (-38i64) as usize, // sys_bpf
+        322 => sys_execveat_stub(arg1 as i32, arg2 as *const u8, arg3 as *const *const u8, arg4 as *const *const u8, arg5 as usize, frame),
+        323 => (-38i64) as usize, // sys_userfaultfd
+        324 => 0, // sys_membarrier
+        325 => 0, // sys_mlock2
+        326 => (-38i64) as usize, // sys_copy_file_range
+        327 => sys_preadv2_stub(arg1 as usize, arg2 as *const IoVecMut, arg3 as usize, arg4, arg5, arg6 as usize),
+        328 => sys_pwritev2_stub(arg1 as usize, arg2 as *const IoVec, arg3 as usize, arg4, arg5, arg6 as usize),
+        329 => 0, // sys_pkey_mprotect
+        330 => (-38i64) as usize, // sys_pkey_alloc
+        331 => 0, // sys_pkey_free
+        332 => sys_statx_stub(arg1 as usize, arg2 as *const u8, arg3 as usize, arg4 as u32, arg5 as *mut u8),
+        333 => (-38i64) as usize, // sys_io_pgetevents
+        334 => 0, // sys_rseq
+        335 => 0, // sys_uretprobe (placeholder)
+
+        // --- Custom, non-Linux-ABI syscalls (500+) ---
+        // For the Hurd-style userspace filesystem translator (src/fs_ipc.rs).
+        // Numbers outside the Linux range so no real ELF binary collides.
+        500 => sys_fs_wait_request(arg1 as *mut u8, arg2 as usize),
+        501 => sys_fs_reply(arg1 as *const u8, arg2 as usize),
+        502 => sys_disk_read(arg1 as u32, arg2 as *mut u8),
+        503 => sys_disk_write(arg1 as u32, arg2 as *const u8),
+
         _ => {
-            // Unknown syscall: fail with -ENOSYS (correct -errno convention)
-            // instead of a bare -1i64, and log it once per *type* rather
-            // than once per call so a retry loop from an unimplemented
-            // syscall can't flood the serial log.
             static mut LOGGED: [u64; 32] = [0; 32];
             let slot = (syscall_num as usize) % 32;
             let already_logged = unsafe { LOGGED[slot] == syscall_num };

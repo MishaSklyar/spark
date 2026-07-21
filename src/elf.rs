@@ -189,9 +189,11 @@ pub fn load_elf(elf_data: &[u8], argv: &[alloc::string::String], envp: &[alloc::
     let mut load_bias = 0;
     if eh.e_type == 3 { // ET_DYN (PIE / Shared Object)
         load_bias = 0x555555554000;
-        crate::serial::write_serial_str("load_elf: PIE executable detected, using load bias: ");
-        crate::serial::write_hex(load_bias as u64);
-        crate::serial::write_serial_str("\n");
+        if crate::serial::is_verbose() {
+            crate::serial::write_serial_str("load_elf: PIE executable detected, using load bias: ");
+            crate::serial::write_hex(load_bias as u64);
+            crate::serial::write_serial_str("\n");
+        }
     }
 
     // Loop through program headers to load PT_LOAD segments and check PT_INTERP
@@ -229,11 +231,13 @@ pub fn load_elf(elf_data: &[u8], argv: &[alloc::string::String], envp: &[alloc::
             let filesz = ph.p_filesz as usize;
             let file_offset = ph.p_offset as usize;
 
-            crate::serial::write_serial_str("load_elf: loading PT_LOAD segment vaddr: ");
-            crate::serial::write_hex(vaddr as u64);
-            crate::serial::write_serial_str(", memsz: ");
-            crate::serial::write_hex(memsz as u64);
-            crate::serial::write_serial_str("\n");
+            if crate::serial::is_verbose() {
+                crate::serial::write_serial_str("load_elf: loading PT_LOAD segment vaddr: ");
+                crate::serial::write_hex(vaddr as u64);
+                crate::serial::write_serial_str(", memsz: ");
+                crate::serial::write_hex(memsz as u64);
+                crate::serial::write_serial_str("\n");
+            }
 
             // Allocate and map pages for the segment
             let start_vaddr = vaddr & !0xFFF;
@@ -295,10 +299,11 @@ pub fn load_elf(elf_data: &[u8], argv: &[alloc::string::String], envp: &[alloc::
     let mut final_entry_point = load_bias + eh.e_entry as usize;
 
     if let Some(ref path) = interpreter_path {
-        crate::serial::write_serial_str("load_elf: loading interpreter: ");
-        crate::serial::write_serial_str(path);
-        crate::serial::write_serial_str("\n");
-
+        if crate::serial::is_verbose() {
+            crate::serial::write_serial_str("load_elf: loading interpreter: ");
+            crate::serial::write_serial_str(path);
+            crate::serial::write_serial_str("\n");
+        }
         if let Some(interp_file) = crate::vfs::vfs_open(path) {
             let fs = crate::ext4::get_fs();
             let inode = fs.read_inode(interp_file.inode_num);
@@ -363,8 +368,6 @@ pub fn load_elf(elf_data: &[u8], argv: &[alloc::string::String], envp: &[alloc::
                     }
                 }
             }
-        } else {
-            crate::serial::write_serial_str("load_elf: failed to open interpreter!\n");
         }
     }
 
@@ -399,7 +402,9 @@ pub fn load_elf(elf_data: &[u8], argv: &[alloc::string::String], envp: &[alloc::
     }
     let user_rsp = 0x7FFFF000 + rsp_offset;
 
-    debug_dump_page_entry(pml4, final_entry_point);
+    if crate::serial::is_verbose() {
+        debug_dump_page_entry(pml4, final_entry_point);
+    }
 
     Some((pml4, final_entry_point, user_rsp))
 }

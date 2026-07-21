@@ -30,6 +30,12 @@ run: $(KERNEL32_ELF) $(DISK_IMG)
 run-serial: $(KERNEL32_ELF) $(DISK_IMG)
 	LD_LIBRARY_PATH=lib qemu-system-x86_64 -cpu max -kernel $(KERNEL32_ELF) -drive file=$(DISK_IMG),format=raw,media=disk -nographic
 
+run-verbose: $(KERNEL32_ELF) $(DISK_IMG)
+	LD_LIBRARY_PATH=lib qemu-system-x86_64 -cpu max -kernel $(KERNEL32_ELF) -append "verbose" -drive file=$(DISK_IMG),format=raw,media=disk -display sdl -serial stdio
+
+run-serial-verbose: $(KERNEL32_ELF) $(DISK_IMG)
+	LD_LIBRARY_PATH=lib qemu-system-x86_64 -cpu max -kernel $(KERNEL32_ELF) -append "verbose" -drive file=$(DISK_IMG),format=raw,media=disk -nographic
+
 clean:
 	cargo clean
 	rm -f $(BOOT_OBJ) $(KERNEL_ELF) $(KERNEL32_ELF) $(DISK_IMG) userspace/init userspace/sh userspace/hello

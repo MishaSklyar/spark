@@ -15,6 +15,7 @@ pub mod ide;
 pub mod ext4;
 pub mod vfs;
 pub mod elf;
+pub mod fs_ipc;
 
 use core::panic::PanicInfo;
 
@@ -29,6 +30,23 @@ pub extern "C" fn kernel_main(magic: u32, multiboot_info_ptr: usize) -> ! {
     // Initialize serial port first so we can output debugging information
     serial::init_serial();
     serial::clear_vga();
+
+    // Multiboot1 info struct: flags at offset 0, cmdline ptr at offset 16.
+    // Bit 2 of flags means the cmdline field is valid.
+    unsafe {
+        let flags = *(multiboot_info_ptr as *const u32);
+        if flags & 0x4 != 0 {
+            let cmdline_ptr = *((multiboot_info_ptr + 16) as *const u32) as usize;
+            let mut len = 0;
+            while *((cmdline_ptr + len) as *const u8) != 0 && len < 256 {
+                len += 1;
+            }
+            let cmdline = core::slice::from_raw_parts(cmdline_ptr as *const u8, len);
+            if cmdline.windows(7).any(|w| w == b"verbose") {
+                serial::set_verbose(true);
+            }
+        }
+    }
 
     serial::write_serial_str("------------------------------------------------\n");
     serial::write_serial_str("Toy Monolithic Kernel booting...\n");
@@ -56,6 +74,37 @@ pub extern "C" fn kernel_main(magic: u32, multiboot_info_ptr: usize) -> ! {
     serial::write_serial_str("Initializing Ext4 Filesystem...\n");
     ext4::Ext4::init();
 
+    // Initialize Scheduler (needed before spawning anything below)
+    serial::write_serial_str("Initializing Scheduler & Multitasking...\n");
+    process::init_scheduler();
+
+    // Load and spawn the userspace ext2 translator (src/fs_ipc.rs,
+    // userspace/ext2_translator.c) first, before /sbin/init - it has to
+    // exist and start servicing requests before anything else tries to
+    // read/write real files through it. Bootstrapped via the same
+    // in-kernel read-only ext4.rs path init used to use exclusively
+    // (chicken-and-egg: the translator's own binary has to be readable
+    // before the translator exists to read it). Optional: if it's
+    // missing or fails to load, the kernel falls back to the old
+    // read-only-in-kernel behavior (src/vfs.rs checks
+    // fs_ipc::translator_registered() before routing through it).
+    serial::write_serial_str("Loading /sbin/ext2_translator...\n");
+    if let Some(file) = vfs::vfs_open("/sbin/ext2_translator") {
+        let fs = ext4::get_fs();
+        let inode = fs.read_inode(file.inode_num);
+        let translator_bytes = fs.read_file(&inode);
+        let argv = alloc::vec![alloc::string::String::from("/sbin/ext2_translator")];
+        let envp = alloc::vec![];
+        if let Some((pml4, entry_point, user_rsp)) = elf::load_elf(&translator_bytes, &argv, &envp) {
+            process::spawn_user(pml4, entry_point, user_rsp);
+            serial::write_serial_str("ext2_translator spawned.\n");
+        } else {
+            serial::write_serial_str("WARNING: failed to parse /sbin/ext2_translator ELF - continuing read-only.\n");
+        }
+    } else {
+        serial::write_serial_str("No /sbin/ext2_translator on disk - continuing read-only.\n");
+    }
+
     // Load /sbin/init from VFS
     serial::write_serial_str("Loading /sbin/init...\n");
     if let Some(file) = vfs::vfs_open("/sbin/init") {
@@ -76,12 +125,8 @@ pub extern "C" fn kernel_main(magic: u32, multiboot_info_ptr: usize) -> ! {
             serial::write_serial_str("\n  User RSP:    ");
             serial::write_hex(user_rsp as u64);
             serial::write_serial_str("\n");
-            
-            // Initialize Scheduler
-            serial::write_serial_str("Initializing Scheduler & Multitasking...\n");
-            process::init_scheduler();
-            
-            // Spawn the loaded user init process (PID 1)
+
+            // Spawn the loaded user init process
             process::spawn_user(pml4, entry_point, user_rsp);
         } else {
             panic!("Failed to load /sbin/init ELF");
