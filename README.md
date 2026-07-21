@@ -91,12 +91,12 @@ writable" — be precise about what's verified:
   the full breakdown - file creation and growth do work now).
 - Process page tables are never freed on exit — long-running sessions can
   exhaust the physical frame allocator.
-- `mmap` doesn't correctly handle multi-segment shared library loading
-  (sub-page-aligned offsets, BSS zero-fill), so dynamically loading a
-  library beyond the main executable + its interpreter (e.g. `apk`'s
-  dependencies) fails with unresolved symbols - confirmed still failing
-  (`Error relocating apk: ... symbol not found`) as of this pass, this is
-  pre-existing/unrelated to the filesystem work above.
+- No PCI driver / no `virtio-net` — no networking at all yet. This is the
+  current front-line task (see `AGENTS.md` fix #16 status / next steps).
+  `apk` itself now loads and runs correctly (a previous `fstat` dev/ino
+  dedup bug that broke shared-library loading is fixed), but without a
+  network driver it can only ever see its local `APKINDEX` cache, not
+  actually fetch packages.
 
 See `AGENTS.md` for the full chronological list of bugs found and fixed.
 
@@ -121,8 +121,12 @@ before running `make`.
 ## Running
 
 ```sh
-make run             # QEMU with an SDL display + serial passthrough
-make run-serial       # QEMU with no graphical display, serial only
+make run                    # QEMU with an SDL display + serial passthrough
+make run-serial              # QEMU with no graphical display, serial only
+make run-verbose              # same as run, plus verbose kernel/ELF-loader/
+                              # syscall tracing (pass "verbose" via multiboot
+                              # cmdline - see serial::is_verbose)
+make run-serial-verbose        # same as run-serial, plus verbose tracing
 ```
 
 ## Userspace

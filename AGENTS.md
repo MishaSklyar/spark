@@ -122,6 +122,46 @@ graph TD
 
 ---
 
+### 16. `apk` Shared-Library Symbol Resolution Fix (`pread64` Offset + `fstat` Dedup Bug)
+- **Problem**: `apk` (Alpine's package manager) ran but printed dozens of
+  `Error relocating apk: <symbol>: symbol not found` lines - real musl ldso
+  relocation-error messages, not a test artifact. `libcrypto.so.3` loaded fine
+  (its PT_LOAD segments got mapped correctly via `mmap`), but `libz.so.1` and
+  `libapk.so.2.14.0` got **zero** `mmap` calls at all before ldso moved on to
+  symbol resolution - i.e. musl's dynamic linker decided not to map them.
+- **Root cause**: `sys_fstat` (`src/syscall.rs`, syscall 5) hardcoded
+  `st_size = 1024` and left `st_dev`/`st_ino` at zero for every open fd.
+  musl's `map_library` calls `fstat(fd)` right after `open()` specifically to
+  dedup already-loaded shared objects by `(st_dev, st_ino)` - with every file
+  reporting the identical `(0, 0)`, ldso concluded `libz.so.1` and
+  `libapk.so.2.14.0` were the *same* library already loaded (`libcrypto.so.3`,
+  the first one opened), skipped mapping them, but still tried resolving
+  `apk`'s own needed symbols against that (wrong) already-mapped image -
+  hence "every apk_* symbol not found."
+- **Secondary bug found + fixed in the same pass**: `sys_pread64` (syscall
+  17) also ignored its `pos` argument entirely and just called `sys_read`
+  against the fd's current cursor - not the actual bug behind the apk
+  failure (that was purely the fstat dedup issue), but a real ABI violation
+  musl's ldso also depends on for correct sub-file positional reads
+  (reading ELF headers/phdrs without disturbing sequential read state).
+  Fixed to seek to `pos`, read, then restore the original cursor.
+- **Fix**: `sys_fstat` now reads the real `File.inode_num` (`st_ino`),
+  `File.size` (`st_size`), a fixed nonzero `st_dev`, and the real file type
+  for `st_mode`, instead of the old fd<=2-vs-everything-else hardcoded stub.
+- **Verified**: after the fix, `libz.so.1`/`libapk.so.2.14.0`/`libssl.so.3`
+  all get real per-segment `mmap` calls with correct file offsets, zero
+  relocation errors, and `apk version` runs to completion (prints the
+  `Installed:`/`Available:` header; only remaining "not found" lines are
+  missing `APKINDEX` cache files, expected with no network in QEMU - not a
+  kernel bug).
+- **Also added**: a boot-time kernel verbosity flag - pass `-append
+  "verbose"` to QEMU (`make run-verbose`/`make run-serial-verbose`) to
+  enable the existing `load_elf:`/page-table-dump serial tracing plus new
+  `sys_openat`/`sys_mmap` call tracing, off by default (`make run`/`make
+  run-serial` stay quiet). See `serial::set_verbose`/`is_verbose`
+  (`src/serial.rs`), parsed from the multiboot1 cmdline field in
+  `kernel_main` (`src/lib.rs`).
+
 ## Current Status & Next Steps
 
 1. **Alpine Rootfs Integration**: Downloaded official Alpine Linux x86_64 stage3 rootfs, replaced symlinks w/ copies of `busybox`, created device node placeholders in `/dev/`, formatted 64MB Ext4 disk image (`disk.img`) using `mke2fs -d alpine_root`.
@@ -138,4 +178,10 @@ graph TD
    - ~~Enable write support in Ext4/VFS~~ — **done, see fix #15**: real ext2/3/4 write support (creation, growth, in-place edit) via a userspace translator, not in-kernel code. Remaining gaps there: no `mkdir`/`rm`, inline-only extent growth, `O_TRUNC` block leak — see fix #15 and `README.md`.
    - Real terminal emulation is still fake/minimal (`ESC[6n` auto-answered w/ a hardcoded `1;1`, no true VT100 state tracking) — fine for `vi`/`ash` so far since they mostly render blind, but anything that actually reads back cursor state for logic (not just rendering) will get wrong answers.
    - `readv` (syscall 19, seen used by `od`) is unimplemented.
-   - PCI enumeration doesn't exist at all yet — needed before any real networking (`virtio-net` was the proposed first target) or hardware framebuffer/tty1-4 work.
+   - ~~`mmap` shared-library loading breaks `apk`~~ — **done, see fix #16**:
+     was actually an `fstat` dev/ino dedup bug, not an `mmap` bug; `apk` now
+     loads all its shared libraries and runs cleanly.
+   - **Next up: PCI enumeration + `virtio-net`.** No PCI driver exists at
+     all yet — this is the current front-line task, blocking any real
+     networking (`apk update`/`apk add` need it to actually fetch packages,
+     not just parse local cache) or hardware framebuffer/tty1-4 work.
