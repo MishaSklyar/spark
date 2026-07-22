@@ -156,12 +156,15 @@ pub fn create_page_table() -> usize {
         let boot_pdpt = (*current_pml4_virt.add(0) & !0xFFF) as *const u64;
         let boot_pdt = (*boot_pdpt.add(0) & !0xFFF) as *const u64;
 
-        // Copy entry 0 and 1 (kernel code/data 0..4MB)
-        *pdt_virt.add(0) = *boot_pdt.add(0);
-        *pdt_virt.add(1) = *boot_pdt.add(1);
-
-        // Copy entries 8..63 (kernel heap and frames 16MB..128MB)
-        for i in 8..64 {
+        // Copy all kernel PDT entries 0..64 (0MB..128MB): kernel code/data
+        // (0-4MB), frame-allocator normal region (4-16MB, used for virtio
+        // buffers/page tables via allocate_page()), and kernel heap/frames
+        // (16-128MB). Entries 2..7 (4-16MB) were previously skipped, which
+        // left that range unmapped in every user process's page table and
+        // caused page faults whenever the kernel touched a page allocated
+        // via allocate_page() (e.g. virtio-net RX/TX buffers) while running
+        // under a user process's CR3.
+        for i in 0..64 {
             *pdt_virt.add(i) = *boot_pdt.add(i);
         }
     }
