@@ -1682,15 +1682,56 @@ fn sys_getppid_full() -> usize {
     sys_getppid()
 }
 
-fn sys_nanosleep_real(_req: *const u8, _rem: *mut u8) -> usize {
-    // Actually yield to the scheduler briefly
-    crate::process::schedule();
+fn sys_nanosleep_real(req: *const i64, rem: *mut i64) -> usize {
+    // Actually block for the requested duration instead of yielding once
+    // and returning immediately. That previous behavior meant every
+    // caller's "sleep 1s between iterations" collapsed to "don't sleep
+    // at all", which is why busybox ping's 1-second inter-packet
+    // interval never elapsed and it never sent a second echo request.
+    //
+    // Same technique as sys_poll's timeout: PIT is programmed for 100Hz
+    // (idt::TIMER_TICKS, 10ms/tick), so convert the requested
+    // (tv_sec, tv_nsec) into ticks and busy-wait (with interrupts
+    // enabled so the timer IRQ that increments TIMER_TICKS - and any
+    // keyboard/network IRQ - can still be serviced) until they elapse.
+    if req.is_null() {
+        return 0;
+    }
+    let (tv_sec, tv_nsec) = unsafe { (*req, *req.add(1)) };
+    if tv_sec < 0 || tv_nsec < 0 {
+        return -22i64 as usize; // -EINVAL
+    }
+    let total_ticks = (tv_sec as u64) * 100 + (tv_nsec as u64) / 10_000_000;
+
+    unsafe {
+        core::arch::asm!("sti");
+    }
+    let start_ticks = unsafe { crate::idt::TIMER_TICKS };
+    loop {
+        let elapsed = unsafe { crate::idt::TIMER_TICKS }.wrapping_sub(start_ticks);
+        if elapsed >= total_ticks {
+            break;
+        }
+        crate::process::schedule();
+        unsafe {
+            core::arch::asm!("pause");
+        }
+    }
+
+    if !rem.is_null() {
+        unsafe {
+            *rem = 0;
+            *rem.add(1) = 0;
+        }
+    }
     0
 }
 
-fn sys_clock_nanosleep(_clockid: i32, _flags: i32, _request: *const u8, _remain: *mut u8) -> usize {
-    crate::process::schedule();
-    0
+fn sys_clock_nanosleep(_clockid: i32, _flags: i32, request: *const i64, remain: *mut i64) -> usize {
+    // TIMER_ABSTIME (flags bit 1) isn't distinguished from relative
+    // sleeps here since every caller so far (musl's usleep/sleep
+    // wrappers) uses relative CLOCK_MONOTONIC/CLOCK_REALTIME requests.
+    sys_nanosleep_real(request, remain)
 }
 
 fn sys_clock_getres(_clk_id: i32, _res: *mut i64) -> usize {
@@ -2036,8 +2077,71 @@ fn sys_socket(_domain: usize, _type: usize, _protocol: usize) -> usize {
     (-38i64) as usize
 }
 
-fn sys_connect(_fd: usize, _usockaddr: *mut u8, _addrlen: usize) -> usize {
-    0
+// Ephemeral local port counter for outbound TCP connections. Wraps back into
+// the ephemeral range (49152-65535) rather than starting from 0 every call,
+// so two connects in quick succession don't collide on the same local port.
+static mut NEXT_TCP_PORT: u16 = 49152;
+
+fn sys_connect(fd: usize, usockaddr: *mut u8, addrlen: usize) -> usize {
+    if usockaddr.is_null() || addrlen < 8 {
+        return -22i64 as usize; // -EINVAL
+    }
+    let proc = unsafe { &mut *get_current_process() };
+    if fd >= proc.fds.len() || proc.fds[fd].is_none() {
+        return -9i64 as usize; // -EBADF
+    }
+    let handle = match proc.fds[fd].as_ref().unwrap().file_type {
+        crate::vfs::FileType::SocketTcp(h) => h,
+        _ => return -88i64 as usize, // -ENOTSOCK / not a TCP socket
+    };
+
+    let family = unsafe { *(usockaddr as *const u16) };
+    if family != 2 {
+        return -97i64 as usize; // -EAFNOSUPPORT
+    }
+    let port_net = unsafe { *(usockaddr.add(2) as *const u16) };
+    let remote_port = u16::from_be(port_net);
+    let ip = unsafe { core::slice::from_raw_parts(usockaddr.add(4), 4) };
+    let remote_addr = smoltcp::wire::IpAddress::v4(ip[0], ip[1], ip[2], ip[3]);
+    let remote_endpoint = smoltcp::wire::IpEndpoint::new(remote_addr, remote_port);
+
+    let local_port = unsafe {
+        let p = NEXT_TCP_PORT;
+        NEXT_TCP_PORT = if p == 65535 { 49152 } else { p + 1 };
+        p
+    };
+
+    let connect_res = crate::net::with_iface_and_sockets(|iface, sockets| {
+        let sock = sockets.get_mut::<smoltcp::socket::tcp::Socket>(handle);
+        sock.connect(iface.context(), remote_endpoint, local_port)
+    });
+
+    match connect_res {
+        Some(Ok(())) => {}
+        Some(Err(_)) => return -111i64 as usize, // -ECONNREFUSED
+        None => return -19i64 as usize, // -ENODEV, net stack not up
+    }
+
+    // Real 3-way handshake: drive the interface's poll loop (same tick-driven
+    // mechanism as sys_nanosleep_real) until the socket reports Established,
+    // or a bounded number of ticks pass without the SYN/ACK completing.
+    let start = unsafe { crate::idt::TIMER_TICKS };
+    let timeout_ticks: u64 = 500; // 5s at 100Hz
+    loop {
+        crate::net::poll();
+        let state = crate::net::with_tcp_socket(handle, |sock| sock.state());
+        match state {
+            Some(smoltcp::socket::tcp::State::Established) => return 0,
+            Some(smoltcp::socket::tcp::State::Closed)
+            | Some(smoltcp::socket::tcp::State::TimeWait) => return -111i64 as usize, // -ECONNREFUSED
+            _ => {}
+        }
+        let elapsed = unsafe { crate::idt::TIMER_TICKS }.wrapping_sub(start);
+        if elapsed > timeout_ticks {
+            return -110i64 as usize; // -ETIMEDOUT
+        }
+        unsafe { core::arch::asm!("sti; hlt; cli"); }
+    }
 }
 
 fn sys_accept_stub(_fd: usize, _usockaddr: *mut u8, _addrlenptr: *mut u32) -> usize {
@@ -2046,6 +2150,40 @@ fn sys_accept_stub(_fd: usize, _usockaddr: *mut u8, _addrlenptr: *mut u32) -> us
 
 fn sys_sendto_stub(_fd: usize, _msg: *mut u8, _len: usize, _flags: usize, _addr: *mut u8, _addrlen: usize) -> usize {
     (-38i64) as usize
+}
+
+// Fill in a struct sockaddr_in (as musl/glibc expect it) with the given
+// IPv4 peer address + port, honoring the caller's _addrlen capacity.
+// Without this, recvfrom() always reports the peer as 0.0.0.0:0 - ping
+// falls back to parsing the (synthesized) IP header instead, but any
+// real socket API user (DNS resolver, wget, apk) needs this to actually
+// know who replied.
+unsafe fn fill_sockaddr_in(_addr: *mut u8, _addrlen: *mut u32, ip: [u8; 4], port: u16) {
+    if _addr.is_null() || _addrlen.is_null() {
+        return;
+    }
+    let cap = unsafe { *_addrlen };
+    if cap < 8 {
+        return;
+    }
+    unsafe {
+        // sin_family = AF_INET (2), little-endian u16
+        *(_addr as *mut u16) = 2;
+        // sin_port: network byte order (big-endian)
+        *(_addr.add(2) as *mut u16) = port.to_be();
+        // sin_addr: 4 bytes, network byte order (already MSB-first from wire)
+        *(_addr.add(4)) = ip[0];
+        *(_addr.add(5)) = ip[1];
+        *(_addr.add(6)) = ip[2];
+        *(_addr.add(7)) = ip[3];
+        // sin_zero padding if the caller's buffer has room (struct sockaddr_in is 16 bytes)
+        if cap >= 16 {
+            for i in 8..16 {
+                *(_addr.add(i)) = 0;
+            }
+        }
+        *_addrlen = 16;
+    }
 }
 
 fn sys_recvfrom(fd: usize, buf: *mut u8, len: usize, _flags: usize, _addr: *mut u8, _addrlen: *mut u32) -> usize {
@@ -2060,7 +2198,15 @@ fn sys_recvfrom(fd: usize, buf: *mut u8, len: usize, _flags: usize, _addr: *mut 
             let res = crate::net::with_udp_socket(handle, |sock| {
                 if sock.can_recv() {
                     match sock.recv_slice(slice) {
-                        Ok((size, _endpoint)) => size as isize,
+                        Ok((size, endpoint)) => {
+                            let ip = match endpoint.endpoint.addr {
+                                smoltcp::wire::IpAddress::Ipv4(v4) => v4.0,
+                                #[allow(unreachable_patterns)]
+                                _ => [0u8; 4],
+                            };
+                            unsafe { fill_sockaddr_in(_addr, _addrlen, ip, endpoint.endpoint.port); }
+                            size as isize
+                        }
                         Err(_) => -1isize,
                     }
                 } else {
@@ -2114,6 +2260,11 @@ fn sys_recvfrom(fd: usize, buf: *mut u8, len: usize, _flags: usize, _addr: *mut 
                     if slice.len() < total_len {
                         return -75i64 as usize; // EOVERFLOW
                     }
+                    // Fill the recvfrom() sockaddr_in out-param with the real
+                    // peer IP (port is meaningless for raw ICMP, use 0).
+                    // Ping's "bytes from X" line reads this, not the
+                    // synthesized IP header below.
+                    unsafe { fill_sockaddr_in(_addr, _addrlen, src, 0); }
                     // Minimal IPv4 header: version/ihl, tos, total_len, id,
                     // flags/frag, ttl, protocol=ICMP(1), checksum(unfilled),
                     // src addr, dst addr (dst left zeroed - ping only reads
@@ -2134,6 +2285,7 @@ fn sys_recvfrom(fd: usize, buf: *mut u8, len: usize, _flags: usize, _addr: *mut 
                     slice[16..20].copy_from_slice(&[0, 0, 0, 0]); // dst (unused by ping)
                     slice[20..20 + icmp_len].copy_from_slice(&icmp_buf[..icmp_len]);
                     total_len as isize as usize
+
                 }
                 None => -11i64 as usize, // EAGAIN
             }
@@ -2370,7 +2522,7 @@ fn sys_capset_stub(_hdrp: *mut u8, _datap: *mut u8) -> usize { sys_capset(_hdrp,
 fn sys_chmod_stub(_path: *const u8, _mode: u32) -> usize { sys_chmod(_path, _mode) }
 fn sys_chown_stub(_path: *const u8, _uid: i32, _gid: i32) -> usize { sys_chown(_path, _uid, _gid) }
 fn sys_clock_getres_stub(_clk_id: i32, _res: *mut i64) -> usize { sys_clock_getres(_clk_id, _res) }
-fn sys_clock_nanosleep_stub(_clockid: i32, _flags: i32, _request: *const u8, _remain: *mut u8) -> usize { sys_clock_nanosleep(_clockid, _flags, _request, _remain) }
+fn sys_clock_nanosleep_stub(_clockid: i32, _flags: i32, _request: *const i64, _remain: *mut i64) -> usize { sys_clock_nanosleep(_clockid, _flags, _request, _remain) }
 fn sys_creat_stub(_path: *const u8, _mode: u32) -> usize { sys_creat(_path, _mode) }
 fn sys_fchdir_stub(_fd: usize) -> usize { sys_fchdir(_fd) }
 fn sys_fchmod_stub(_fd: usize, _mode: u32) -> usize { sys_fchmod(_fd, _mode) }
@@ -2758,11 +2910,26 @@ fn sys_getppid() -> usize {
     proc.parent_pid.unwrap_or(0)
 }
 
-fn sys_clock_gettime(_clk_id: i32, tp: *mut i64) -> usize {
-    if !tp.is_null() {
+// clk_id values musl actually issues here (see musl's time.h):
+const CLOCK_REALTIME: i32 = 0;
+const CLOCK_MONOTONIC: i32 = 1;
+
+fn sys_clock_gettime(clk_id: i32, tp: *mut i64) -> usize {
+    // Both REALTIME and MONOTONIC are derived from the same 100Hz PIT
+    // tick counter (see idt.rs TIMER_TICKS, incremented on IRQ0/int 32).
+    // This was previously hardcoded to 0, which broke every timeout/
+    // interval computation done via clock_gettime(2) instead of
+    // gettimeofday(2) - notably busybox ping's inter-packet interval
+    // and musl's internal poll/select deadline math, causing ping to
+    // send exactly one packet and then loop forever on recvfrom(EAGAIN)
+    // because "has 1 second elapsed since last send" was always false.
+    if !tp.is_null() && (clk_id == CLOCK_REALTIME || clk_id == CLOCK_MONOTONIC) {
+        let ticks = unsafe { crate::idt::TIMER_TICKS };
+        let tv_sec = (ticks / 100) as i64;
+        let tv_nsec = ((ticks % 100) * 10_000_000) as i64; // 10ms/tick -> ns
         unsafe {
-            *tp = 0;
-            *tp.add(1) = 0;
+            *tp = tv_sec;
+            *tp.add(1) = tv_nsec;
         }
     }
     0
@@ -3181,7 +3348,7 @@ pub extern "C" fn handle_linux_syscall(frame: &mut InterruptStackFrame) {
 
         // --- Signals & sleep (34-38) ---
         34 => sys_pause(),
-        35 => sys_nanosleep_real(arg1 as *const u8, arg2 as *mut u8),
+        35 => sys_nanosleep_real(arg1 as *const i64, arg2 as *mut i64),
         36 => sys_getitimer_stub(arg1 as i32, arg2 as *mut u8),
         37 => sys_alarm(arg1 as u32),
         38 => sys_setitimer_stub(arg1 as i32, arg2 as *mut u8, arg3 as *mut u8),
@@ -3406,7 +3573,7 @@ pub extern "C" fn handle_linux_syscall(frame: &mut InterruptStackFrame) {
         227 => 0, // sys_clock_settime
         228 => sys_clock_gettime(arg1 as i32, arg2 as *mut i64),
         229 => sys_clock_getres(arg1 as i32, arg2 as *mut i64),
-        230 => sys_clock_nanosleep(arg1 as i32, arg2 as i32, arg3 as *const u8, arg4 as *mut u8),
+        230 => sys_clock_nanosleep(arg1 as i32, arg2 as i32, arg3 as *const i64, arg4 as *mut i64),
 
         // --- Process group / epoll (231-245) ---
         231 => sys_exit(arg1 as i32), // sys_exit_group

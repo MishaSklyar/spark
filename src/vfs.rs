@@ -297,12 +297,69 @@ impl File {
                 buf.len()
             }
             FileType::Kmsg => 0,
+            FileType::SocketTcp(handle) => {
+                // read(2) on a connected TCP socket: block (tick-driven,
+                // same pattern as sys_nanosleep_real/sys_connect) until data
+                // arrives, the peer closes, or a bounded timeout elapses.
+                // Without this, musl's fread()/read() loop that wget uses
+                // to pull the HTTP response silently sees 0 bytes forever.
+                let start = unsafe { crate::idt::TIMER_TICKS };
+                let timeout_ticks: u64 = 500; // 5s at 100Hz
+                loop {
+                    crate::net::poll();
+                    let res = crate::net::with_tcp_socket(handle, |sock| {
+                        if sock.can_recv() {
+                            sock.recv_slice(buf).ok()
+                        } else if !sock.may_recv() {
+                            Some(0) // peer closed - EOF
+                        } else {
+                            None
+                        }
+                    });
+                    match res {
+                        Some(Some(n)) => return n,
+                        _ => {}
+                    }
+                    let elapsed = unsafe { crate::idt::TIMER_TICKS }.wrapping_sub(start);
+                    if elapsed > timeout_ticks {
+                        return 0;
+                    }
+                    unsafe { core::arch::asm!("sti; hlt; cli"); }
+                }
+            }
             _ => 0,
         }
     }
 
     pub fn write(&mut self, buf: &[u8]) -> usize {
         match self.file_type {
+            FileType::SocketTcp(handle) => {
+                // write(2) on a connected TCP socket: block until smoltcp's
+                // send buffer has room, push the bytes, then poll once more
+                // so the segment actually gets queued for TX instead of
+                // sitting until the next scheduler-driven net::poll().
+                let start = unsafe { crate::idt::TIMER_TICKS };
+                let timeout_ticks: u64 = 500; // 5s at 100Hz
+                loop {
+                    crate::net::poll();
+                    let res = crate::net::with_tcp_socket(handle, |sock| {
+                        if sock.can_send() {
+                            sock.send_slice(buf).ok()
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(Some(n)) = res {
+                        crate::net::poll();
+                        return n;
+                    }
+                    let elapsed = unsafe { crate::idt::TIMER_TICKS }.wrapping_sub(start);
+                    if elapsed > timeout_ticks {
+                        return 0;
+                    }
+                    unsafe { core::arch::asm!("sti; hlt; cli"); }
+                }
+            }
             FileType::Regular => {
                 // If the translator is up, do a real write (in-place only
                 // for now - see ext2_translator.c's ext2_write TODO for
