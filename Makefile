@@ -1,7 +1,7 @@
 KERNEL_ELF = kernel.elf
 KERNEL32_ELF = kernel32.elf
 BOOT_OBJ = boot.o
-RUST_LIB = target/debug/libkernel.a
+RUST_LIB = target/x86_64-unknown-linux-gnu/debug/libkernel.a
 DISK_IMG = disk.img
 
 .PHONY: all clean run
@@ -12,7 +12,7 @@ $(BOOT_OBJ): boot.S
 	gcc -c boot.S -o $(BOOT_OBJ) -m64
 
 $(RUST_LIB): src/lib.rs src/serial.rs src/mem.rs src/gdt.rs src/idt.rs src/pic.rs src/syscall.rs src/memory.rs src/process.rs src/ide.rs src/ext4.rs src/vfs.rs src/elf.rs Cargo.toml .cargo/config.toml
-	cargo build
+	cargo build --target x86_64-unknown-linux-gnu
 
 $(KERNEL_ELF): $(BOOT_OBJ) $(RUST_LIB) linker.ld
 	ld -n -T linker.ld -o $(KERNEL_ELF) $(BOOT_OBJ) $(RUST_LIB)
@@ -24,17 +24,19 @@ $(DISK_IMG):
 	dd if=/dev/zero of=$(DISK_IMG) bs=1M count=64
 	mke2fs -t ext4 -d alpine_root -F $(DISK_IMG) 64M
 
+NET_ARGS = -netdev user,id=net0 -device virtio-net-pci,netdev=net0,disable-legacy=off,disable-modern=on
+
 run: $(KERNEL32_ELF) $(DISK_IMG)
-	LD_LIBRARY_PATH=lib qemu-system-x86_64 -cpu max -kernel $(KERNEL32_ELF) -drive file=$(DISK_IMG),format=raw,media=disk -display sdl -serial stdio
+	LD_LIBRARY_PATH=lib qemu-system-x86_64 -cpu max -kernel $(KERNEL32_ELF) -drive file=$(DISK_IMG),format=raw,media=disk $(NET_ARGS) -display sdl -serial stdio
 
 run-serial: $(KERNEL32_ELF) $(DISK_IMG)
-	LD_LIBRARY_PATH=lib qemu-system-x86_64 -cpu max -kernel $(KERNEL32_ELF) -drive file=$(DISK_IMG),format=raw,media=disk -nographic
+	LD_LIBRARY_PATH=lib qemu-system-x86_64 -cpu max -kernel $(KERNEL32_ELF) -drive file=$(DISK_IMG),format=raw,media=disk $(NET_ARGS) -nographic
 
 run-verbose: $(KERNEL32_ELF) $(DISK_IMG)
-	LD_LIBRARY_PATH=lib qemu-system-x86_64 -cpu max -kernel $(KERNEL32_ELF) -append "verbose" -drive file=$(DISK_IMG),format=raw,media=disk -display sdl -serial stdio
+	LD_LIBRARY_PATH=lib qemu-system-x86_64 -cpu max -kernel $(KERNEL32_ELF) -append "verbose" -drive file=$(DISK_IMG),format=raw,media=disk $(NET_ARGS) -display sdl -serial stdio
 
 run-serial-verbose: $(KERNEL32_ELF) $(DISK_IMG)
-	LD_LIBRARY_PATH=lib qemu-system-x86_64 -cpu max -kernel $(KERNEL32_ELF) -append "verbose" -drive file=$(DISK_IMG),format=raw,media=disk -nographic
+	LD_LIBRARY_PATH=lib qemu-system-x86_64 -cpu max -kernel $(KERNEL32_ELF) -append "verbose" -drive file=$(DISK_IMG),format=raw,media=disk $(NET_ARGS) -nographic
 
 clean:
 	cargo clean
