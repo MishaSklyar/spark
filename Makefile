@@ -26,17 +26,25 @@ $(DISK_IMG):
 
 NET_ARGS = -netdev user,id=net0 -device virtio-net-pci,netdev=net0,disable-legacy=off,disable-modern=on
 
+# KVM hardware acceleration (host is x86_64 w/ /dev/kvm) instead of the
+# default TCG software JIT - TCG's translation-block cache adds ~40MB of
+# host RSS overhead on top of the guest's own 128MB regardless of guest
+# activity, which is most of "why does the kernel use so much RAM" in
+# the host-side qemu-system-x86_64 process. KVM_ARGS is split out so it
+# can be dropped (e.g. `make run KVM_ARGS=` on a host without /dev/kvm).
+KVM_ARGS = -enable-kvm -cpu host
+
 run: $(KERNEL32_ELF) $(DISK_IMG)
-	LD_LIBRARY_PATH=lib qemu-system-x86_64 -cpu max -kernel $(KERNEL32_ELF) -drive file=$(DISK_IMG),format=raw,media=disk $(NET_ARGS) -display sdl -serial stdio
+	LD_LIBRARY_PATH=lib qemu-system-x86_64 $(KVM_ARGS) -kernel $(KERNEL32_ELF) -drive file=$(DISK_IMG),format=raw,media=disk $(NET_ARGS) -display sdl -serial stdio
 
 run-serial: $(KERNEL32_ELF) $(DISK_IMG)
-	LD_LIBRARY_PATH=lib qemu-system-x86_64 -cpu max -kernel $(KERNEL32_ELF) -drive file=$(DISK_IMG),format=raw,media=disk $(NET_ARGS) -nographic
+	LD_LIBRARY_PATH=lib qemu-system-x86_64 $(KVM_ARGS) -kernel $(KERNEL32_ELF) -drive file=$(DISK_IMG),format=raw,media=disk $(NET_ARGS) -nographic
 
 run-verbose: $(KERNEL32_ELF) $(DISK_IMG)
-	LD_LIBRARY_PATH=lib qemu-system-x86_64 -cpu max -kernel $(KERNEL32_ELF) -append "verbose" -drive file=$(DISK_IMG),format=raw,media=disk $(NET_ARGS) -display sdl -serial stdio
+	LD_LIBRARY_PATH=lib qemu-system-x86_64 $(KVM_ARGS) -kernel $(KERNEL32_ELF) -append "verbose" -drive file=$(DISK_IMG),format=raw,media=disk $(NET_ARGS) -display sdl -serial stdio
 
 run-serial-verbose: $(KERNEL32_ELF) $(DISK_IMG)
-	LD_LIBRARY_PATH=lib qemu-system-x86_64 -cpu max -kernel $(KERNEL32_ELF) -append "verbose" -drive file=$(DISK_IMG),format=raw,media=disk $(NET_ARGS) -nographic
+	LD_LIBRARY_PATH=lib qemu-system-x86_64 $(KVM_ARGS) -kernel $(KERNEL32_ELF) -append "verbose" -drive file=$(DISK_IMG),format=raw,media=disk $(NET_ARGS) -nographic
 
 clean:
 	cargo clean
