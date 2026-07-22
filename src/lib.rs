@@ -16,6 +16,9 @@ pub mod ext4;
 pub mod vfs;
 pub mod elf;
 pub mod fs_ipc;
+pub mod pci;
+pub mod virtio_net;
+pub mod net;
 
 use core::panic::PanicInfo;
 
@@ -69,6 +72,18 @@ pub extern "C" fn kernel_main(magic: u32, multiboot_info_ptr: usize) -> ! {
     // Initialize PIC
     serial::write_serial_str("Initializing PIC (remapping IRQs)...\n");
     pic::init_pic();
+
+    // Initialize PCI + virtio-net (polling-based, best-effort)
+    serial::write_serial_str("Scanning PCI bus...\n");
+    unsafe { pci::pci_enumerate(); }
+    if virtio_net::init() {
+        serial::write_serial_str("virtio-net initialized.\n");
+        if net::init() {
+            serial::write_serial_str("smoltcp interface up.\n");
+        }
+    } else {
+        serial::write_serial_str("No virtio-net device found - continuing without networking.\n");
+    }
 
     // Initialize Ext4 filesystem
     serial::write_serial_str("Initializing Ext4 Filesystem...\n");

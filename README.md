@@ -151,6 +151,16 @@ see the SPDX headers in each vendored file. Not modified except where a
 file is explicitly noted as pruned (`vnode_if.src`, trimmed to the VOPs
 actually used, upstream blocks otherwise kept verbatim).
 
+`vendor/freebsd-virtio/` contains files taken verbatim from the
+[FreeBSD source tree](https://github.com/freebsd/freebsd-src)
+(`sys/dev/virtio/`), vendored as reference material for the upcoming
+PCI/virtio-net driver work: `network/if_vtnet.c`, `network/if_vtnetvar.h`,
+`network/virtio_net.h`, `pci/virtio_pci.c`, `pci/virtio_pci_legacy.c`,
+`include/virtio_pci.h`, `include/virtio.h`, `include/virtqueue.h`,
+`include/virtio_ring.h`. Original authorship: Bryan Venteicher and The
+FreeBSD Project. Licensed BSD-2-Clause / BSD-3-Clause — see the SPDX
+headers in each vendored file. Not modified.
+
 ## License
 
 BSD-2-Clause for the kernel and `userspace/init.c` (this repository's own
