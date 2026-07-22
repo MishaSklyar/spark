@@ -259,6 +259,9 @@ pub extern "C" fn handle_interrupt(frame: *mut InterruptStackFrame) {
         unsafe {
             crate::serial::outb(0x20, 0x20);
         }
+        // No IRQ line wired for virtio-net yet - piggyback network polling
+        // on the 100Hz timer tick instead.
+        crate::net::poll();
     } else if f.int_num == 33 {
         // Keyboard Interrupt
         // Read scan code from keyboard controller port 0x60
