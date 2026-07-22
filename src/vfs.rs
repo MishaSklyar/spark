@@ -34,6 +34,10 @@ pub enum FileType {
     Zero,
     Directory,
     ProcMeminfo,
+    ProcNetDev,
+    SocketTcp(smoltcp::iface::SocketHandle),
+    SocketUdp(smoltcp::iface::SocketHandle),
+    SocketIcmp(smoltcp::iface::SocketHandle),
     Urandom,
     Kmsg,
 }
@@ -157,6 +161,24 @@ impl File {
         }
     }
 
+    pub fn open_proc_net_dev() -> Self {
+        use core::fmt::Write;
+        let mut content = alloc::string::String::new();
+        let _ = write!(
+            content,
+            "Inter-|   Receive                                                |  Transmit\n face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n  eth0:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0\n"
+        );
+        let bytes = content.into_bytes();
+        let size = bytes.len();
+        Self {
+            inode_num: 0,
+            cursor: 0,
+            size,
+            file_type: FileType::ProcNetDev,
+            virtual_content: bytes,
+        }
+    }
+
     pub fn read(&mut self, buf: &mut [u8]) -> usize {
         match self.file_type {
             FileType::Regular => {
@@ -249,6 +271,15 @@ impl File {
                     *byte = 0;
                 }
                 buf.len()
+            }
+            FileType::ProcNetDev => {
+                if self.cursor >= self.virtual_content.len() {
+                    return 0;
+                }
+                let to_read = core::cmp::min(buf.len(), self.virtual_content.len() - self.cursor);
+                buf[0..to_read].copy_from_slice(&self.virtual_content[self.cursor..self.cursor + to_read]);
+                self.cursor += to_read;
+                to_read
             }
             FileType::ProcMeminfo => {
                 if self.cursor >= self.virtual_content.len() {
@@ -378,6 +409,9 @@ pub fn vfs_open(path: &str) -> Option<File> {
     }
     if path == "/proc/meminfo" {
         return Some(File::open_proc_meminfo());
+    }
+    if path == "/proc/net/dev" {
+        return Some(File::open_proc_net_dev());
     }
 
     // Translator up: LOOKUP through it (also exercises the same path the
