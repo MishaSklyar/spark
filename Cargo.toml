@@ -10,6 +10,7 @@ crate-type = ["staticlib"]
 
 
 [dependencies]
+smoltcp = { version = "0.11", default-features = false, features = ["proto-ipv4", "proto-igmp", "medium-ethernet", "socket-raw", "socket-icmp", "socket-udp", "socket-tcp", "alloc"] }
 
 [profile.dev]
 panic = "abort"

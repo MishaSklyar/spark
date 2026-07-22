@@ -104,6 +104,37 @@ impl FrameAllocator {
         None
     }
 
+    // Scans for `n` consecutive free bits (bit-level, not word-level, since
+    // vring layouts need contiguous multi-page physical regions but rarely
+    // more than a page or two).
+    fn allocate_contiguous(&mut self, n: usize) -> Option<usize> {
+        if n == 0 {
+            return None;
+        }
+        let mut run_start = 0usize;
+        let mut run_len = 0usize;
+        for page_idx in 3072..NUM_PAGES {
+            let word = page_idx / 64;
+            let bit = page_idx % 64;
+            let free = self.bitmap[word] & (1 << bit) == 0;
+            if free {
+                if run_len == 0 {
+                    run_start = page_idx;
+                }
+                run_len += 1;
+                if run_len == n {
+                    for i in run_start..run_start + n {
+                        self.bitmap[i / 64] |= 1 << (i % 64);
+                    }
+                    return Some(MEMORY_START + run_start * PAGE_SIZE);
+                }
+            } else {
+                run_len = 0;
+            }
+        }
+        None
+    }
+
     fn free_frame(&mut self, addr: usize) {
         if addr < MEMORY_START || addr >= MEMORY_END {
             return;
@@ -123,6 +154,14 @@ pub fn allocate_page() -> Option<usize> {
 
 pub fn allocate_page_for_table() -> Option<usize> {
     PHYSICAL_ALLOCATOR.lock().allocate_frame_above_16mb()
+}
+
+/// Allocate `n` physically contiguous 4KB pages (identity-mapped, so the
+/// returned address is usable directly as a pointer). Used by virtio
+/// virtqueues, whose desc/avail/used rings must live in one contiguous
+/// physical region referenced by a single PFN.
+pub fn allocate_contiguous_pages(n: usize) -> Option<usize> {
+    PHYSICAL_ALLOCATOR.lock().allocate_contiguous(n)
 }
 
 pub fn free_page(addr: usize) {
