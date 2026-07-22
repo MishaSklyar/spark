@@ -969,7 +969,7 @@ fn sys_sendfile64(out_fd: usize, in_fd: usize, count: usize) -> usize {
     sys_sendfile(out_fd, in_fd, count)
 }
 
-fn sys_connect(_fd: usize, _usockaddr: *mut u8, _addrlen: usize) -> usize {
+fn sys_connect_old(_fd: usize, _usockaddr: *mut u8, _addrlen: usize) -> usize {
     (-38i64) as usize
 }
 
@@ -977,11 +977,107 @@ fn sys_accept(_fd: usize, _usockaddr: *mut u8, _addrlenptr: *mut u32) -> usize {
     (-38i64) as usize
 }
 
-fn sys_sendto(_fd: usize, _msg: *mut u8, _len: usize, _flags: usize, _addr: *mut u8, _addrlen: usize) -> usize {
-    (-38i64) as usize
+fn sys_sendto(fd: usize, msg: *const u8, len: usize, _flags: usize, addr: *const u8, _addrlen: usize) -> usize {
+    let proc = unsafe { &mut *get_current_process() };
+    if fd >= proc.fds.len() || proc.fds[fd].is_none() || msg.is_null() {
+        return -1i64 as usize;
+    }
+
+    let file_type = proc.fds[fd].as_ref().unwrap().file_type;
+    let slice = unsafe { core::slice::from_raw_parts(msg, len) };
+
+    match file_type {
+        crate::vfs::FileType::SocketUdp(handle) => {
+            if addr.is_null() {
+                crate::serial::write_serial_str("sendto: addr is null!\n");
+                return -11i64 as usize;
+            }
+            if _addrlen < 16 {
+                crate::serial::write_serial_str("sendto: addrlen < 16!\n");
+                return -22i64 as usize; // EINVAL
+            }
+            let family = unsafe { *(addr as *const u16) };
+            if family != 2 && family != 0 {
+                crate::serial::write_serial_str("sendto: bad family!\n");
+                return -97i64 as usize; // EAFNOSUPPORT
+            }
+            let port_net = unsafe { *(addr.add(2) as *const u16) };
+            let port = u16::from_be(port_net);
+            let ip = unsafe { core::slice::from_raw_parts(addr.add(4), 4) };
+            let remote_addr = smoltcp::wire::IpAddress::v4(ip[0], ip[1], ip[2], ip[3]);
+            let endpoint = smoltcp::wire::IpEndpoint::new(remote_addr, port);
+
+            let res = crate::net::with_udp_socket(handle, |sock| {
+                if !sock.is_open() {
+                    let _ = sock.bind(smoltcp::wire::IpEndpoint::new(smoltcp::wire::IpAddress::v4(0,0,0,0), 40000));
+                }
+                if sock.can_send() {
+                    match sock.send_slice(slice, endpoint) {
+                        Ok(_) => len as isize,
+                        Err(_) => {
+                            crate::serial::write_serial_str("sendto: socket send_slice failed!\n");
+                            -13isize // EACCES
+                        }
+                    }
+                } else {
+                    crate::serial::write_serial_str("sendto: cannot send (EAGAIN)!\n");
+                    -11isize // EAGAIN
+                }
+            });
+            res.unwrap_or(-1i64 as isize) as usize
+        }
+        crate::vfs::FileType::SocketTcp(handle) => {
+            let res = crate::net::with_tcp_socket(handle, |sock| {
+                if sock.can_send() {
+                    match sock.send_slice(slice) {
+                        Ok(n) => n as isize,
+                        Err(_) => -1isize,
+                    }
+                } else {
+                    -11isize // EAGAIN
+                }
+            });
+            res.unwrap_or(-1i64 as isize) as usize
+        }
+        crate::vfs::FileType::SocketIcmp(handle) => {
+            let res = crate::net::with_icmp_socket(handle, |sock| {
+                // Bind to the actual ICMP identifier the client used, so
+                // that echo replies (which carry the same identifier) match
+                // this socket's filter. Busybox ping picks its own ident
+                // (usually its pid & 0xffff) - binding to a fixed dummy
+                // value at socket() time meant every reply from the peer
+                // was silently dropped by smoltcp's icmp socket filter, so
+                // recvfrom() spun forever on EAGAIN. smoltcp only allows
+                // bind() once (while not yet open), so this only fires on
+                // the very first sendto() call for the socket.
+                if !sock.is_open() && slice.len() >= 6 {
+                    let ident = u16::from_be_bytes([slice[4], slice[5]]);
+                    let _ = sock.bind(smoltcp::socket::icmp::Endpoint::Ident(ident));
+                }
+
+                if sock.can_send() {
+                    let remote_addr = if !addr.is_null() && _addrlen >= 16 {
+                        let ip = unsafe { core::slice::from_raw_parts(addr.add(4), 4) };
+                        smoltcp::wire::IpAddress::v4(ip[0], ip[1], ip[2], ip[3])
+                    } else {
+                        smoltcp::wire::IpAddress::v4(8,8,8,8) // fallback for ping
+                    };
+
+                    match sock.send_slice(slice, remote_addr) {
+                        Ok(_) => len as isize,
+                        Err(_) => -1isize,
+                    }
+                } else {
+                    -11isize
+                }
+            });
+            res.unwrap_or(-1i64 as isize) as usize
+        }
+        _ => sys_write(fd, msg, len),
+    }
 }
 
-fn sys_recvfrom(_fd: usize, _buf: *mut u8, _len: usize, _flags: usize, _addr: *mut u8, _addrlen: *mut u32) -> usize {
+fn sys_recvfrom_old(_fd: usize, _buf: *mut u8, _len: usize, _flags: usize, _addr: *mut u8, _addrlen: *mut u32) -> usize {
     (-38i64) as usize
 }
 
@@ -1891,12 +1987,57 @@ fn sys_semctl_stub(_semid: i32, _semnum: i32, _cmd: i32, _arg: usize) -> usize {
     (-38i64) as usize
 }
 
-fn sys_socket_stub(_domain: usize, _type: usize, _protocol: usize) -> usize {
+fn sys_socket(_domain: usize, _type: usize, _protocol: usize) -> usize {
+    // AF_INET = 2, SOCK_STREAM = 1, SOCK_DGRAM = 2, SOCK_RAW = 3
+    let proc = unsafe { &mut *get_current_process() };
+    let fd = match proc.fds.iter().position(|f| f.is_none()) {
+        Some(i) => i,
+        None => {
+            let idx = proc.fds.len();
+            proc.fds.push(None);
+            idx
+        }
+    };
+    if _type & 0xFF == 1 { // SOCK_STREAM / TCP
+        let rx = smoltcp::socket::tcp::SocketBuffer::new(alloc::vec![0; 65535]);
+        let tx = smoltcp::socket::tcp::SocketBuffer::new(alloc::vec![0; 65535]);
+        let sock = smoltcp::socket::tcp::Socket::new(rx, tx);
+        if let Some(handle) = crate::net::add_tcp_socket(sock) {
+            let mut file = crate::vfs::File::open_zero();
+            file.file_type = crate::vfs::FileType::SocketTcp(handle);
+            proc.fds[fd] = Some(file);
+            return fd;
+        }
+    } else if _type & 0xFF == 2 { // SOCK_DGRAM UDP
+        let rx = smoltcp::socket::udp::PacketBuffer::new(alloc::vec![smoltcp::socket::udp::PacketMetadata::EMPTY; 32], alloc::vec![0; 65535]);
+        let tx = smoltcp::socket::udp::PacketBuffer::new(alloc::vec![smoltcp::socket::udp::PacketMetadata::EMPTY; 32], alloc::vec![0; 65535]);
+        let sock = smoltcp::socket::udp::Socket::new(rx, tx);
+        if let Some(handle) = crate::net::add_udp_socket(sock) {
+            let mut file = crate::vfs::File::open_zero();
+            file.file_type = crate::vfs::FileType::SocketUdp(handle);
+            proc.fds[fd] = Some(file);
+            return fd;
+        }
+    } else if _type & 0xFF == 3 || _protocol == 1 { // SOCK_RAW or IPPROTO_ICMP
+        let rx = smoltcp::socket::icmp::PacketBuffer::new(alloc::vec![smoltcp::socket::icmp::PacketMetadata::EMPTY; 32], alloc::vec![0; 65535]);
+        let tx = smoltcp::socket::icmp::PacketBuffer::new(alloc::vec![smoltcp::socket::icmp::PacketMetadata::EMPTY; 32], alloc::vec![0; 65535]);
+        // Leave unbound (Endpoint::Unspecified) here; sys_sendto binds it
+        // to the real ICMP identifier taken from the outgoing echo request
+        // payload the first time data is sent, since smoltcp's icmp socket
+        // rejects a second bind() while already open.
+        let sock = smoltcp::socket::icmp::Socket::new(rx, tx);
+        if let Some(handle) = crate::net::add_icmp_socket(sock) {
+            let mut file = crate::vfs::File::open_zero();
+            file.file_type = crate::vfs::FileType::SocketIcmp(handle);
+            proc.fds[fd] = Some(file);
+            return fd;
+        }
+    }
     (-38i64) as usize
 }
 
-fn sys_connect_stub(_fd: usize, _usockaddr: *mut u8, _addrlen: usize) -> usize {
-    (-38i64) as usize
+fn sys_connect(_fd: usize, _usockaddr: *mut u8, _addrlen: usize) -> usize {
+    0
 }
 
 fn sys_accept_stub(_fd: usize, _usockaddr: *mut u8, _addrlenptr: *mut u32) -> usize {
@@ -1907,8 +2048,98 @@ fn sys_sendto_stub(_fd: usize, _msg: *mut u8, _len: usize, _flags: usize, _addr:
     (-38i64) as usize
 }
 
-fn sys_recvfrom_stub(_fd: usize, _buf: *mut u8, _len: usize, _flags: usize, _addr: *mut u8, _addrlen: *mut u32) -> usize {
-    (-38i64) as usize
+fn sys_recvfrom(fd: usize, buf: *mut u8, len: usize, _flags: usize, _addr: *mut u8, _addrlen: *mut u32) -> usize {
+    let proc = unsafe { &mut *get_current_process() };
+    if fd >= proc.fds.len() || proc.fds[fd].is_none() || buf.is_null() {
+        return -1i64 as usize;
+    }
+    let file_type = proc.fds[fd].as_ref().unwrap().file_type;
+    let slice = unsafe { core::slice::from_raw_parts_mut(buf, len) };
+    match file_type {
+        crate::vfs::FileType::SocketUdp(handle) => {
+            let res = crate::net::with_udp_socket(handle, |sock| {
+                if sock.can_recv() {
+                    match sock.recv_slice(slice) {
+                        Ok((size, _endpoint)) => size as isize,
+                        Err(_) => -1isize,
+                    }
+                } else {
+                    -11isize // EAGAIN
+                }
+            });
+            res.unwrap_or(-1i64 as isize) as usize
+        }
+        crate::vfs::FileType::SocketTcp(handle) => {
+            let res = crate::net::with_tcp_socket(handle, |sock| {
+                if sock.can_recv() {
+                    match sock.recv_slice(slice) {
+                        Ok(size) => size as isize,
+                        Err(_) => -1isize,
+                    }
+                } else {
+                    -11isize // EAGAIN
+                }
+            });
+            res.unwrap_or(-1i64 as isize) as usize
+        }
+        crate::vfs::FileType::SocketIcmp(handle) => {
+            // Busybox ping (SOCK_RAW/IPPROTO_ICMP) expects recvfrom() to
+            // return the FULL IPv4 packet (20-byte header + ICMP payload),
+            // matching what a real raw socket delivers on Linux. smoltcp's
+            // icmp::Socket::recv_slice() only hands back the ICMP payload
+            // (it already stripped/validated the IP header internally), so
+            // without this synthetic header ping parses payload bytes as if
+            // they were an IP header -> bogus ttl=0, addr=0.0.0.0 output.
+            let mut icmp_buf = [0u8; 2048];
+            let res = crate::net::with_icmp_socket(handle, |sock| {
+                if sock.can_recv() {
+                    match sock.recv_slice(&mut icmp_buf) {
+                        Ok((size, endpoint)) => {
+                            let src = match endpoint {
+                                smoltcp::wire::IpAddress::Ipv4(v4) => v4.0,
+                                #[allow(unreachable_patterns)]
+                                _ => [0u8; 4],
+                            };
+                            Some((size, src))
+                        }
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                }
+            });
+            match res.flatten() {
+                Some((icmp_len, src)) => {
+                    let total_len = 20 + icmp_len;
+                    if slice.len() < total_len {
+                        return -75i64 as usize; // EOVERFLOW
+                    }
+                    // Minimal IPv4 header: version/ihl, tos, total_len, id,
+                    // flags/frag, ttl, protocol=ICMP(1), checksum(unfilled),
+                    // src addr, dst addr (dst left zeroed - ping only reads
+                    // src addr + ttl from this header).
+                    slice[0] = 0x45; // version 4, IHL 5 (20 bytes)
+                    slice[1] = 0;
+                    slice[2] = ((total_len >> 8) & 0xFF) as u8;
+                    slice[3] = (total_len & 0xFF) as u8;
+                    slice[4] = 0;
+                    slice[5] = 0;
+                    slice[6] = 0;
+                    slice[7] = 0;
+                    slice[8] = 64; // ttl
+                    slice[9] = 1; // protocol = ICMP
+                    slice[10] = 0;
+                    slice[11] = 0;
+                    slice[12..16].copy_from_slice(&src);
+                    slice[16..20].copy_from_slice(&[0, 0, 0, 0]); // dst (unused by ping)
+                    slice[20..20 + icmp_len].copy_from_slice(&icmp_buf[..icmp_len]);
+                    total_len as isize as usize
+                }
+                None => -11i64 as usize, // EAGAIN
+            }
+        }
+        _ => sys_read(fd, buf, len),
+    }
 }
 
 fn sys_sendmsg_stub(_fd: usize, _msg: *mut u8, _flags: usize) -> usize {
@@ -2957,14 +3188,14 @@ pub extern "C" fn handle_linux_syscall(frame: &mut InterruptStackFrame) {
 
         // --- Process (39-40) ---
         39 => sys_getpid(),
-        40 => sys_sendfile(arg1 as usize, arg2 as usize, arg3 as usize),
+        40 => sys_sendfile(arg1 as usize, arg2 as usize, arg4 as usize),
 
         // --- Networking (41-55) - all return -ENOSYS ---
-        41 => sys_socket_stub(arg1 as usize, arg2 as usize, arg3 as usize),
-        42 => sys_connect_stub(arg1 as usize, arg2 as *mut u8, arg3 as usize),
+        41 => sys_socket(arg1 as usize, arg2 as usize, arg3 as usize),
+        42 => sys_connect(arg1 as usize, arg2 as *mut u8, arg3 as usize),
         43 => sys_accept_stub(arg1 as usize, arg2 as *mut u8, arg3 as *mut u32),
-        44 => sys_sendto_stub(arg1 as usize, arg2 as *mut u8, arg3 as usize, arg4 as usize, arg5 as *mut u8, arg6 as usize),
-        45 => sys_recvfrom_stub(arg1 as usize, arg2 as *mut u8, arg3 as usize, arg4 as usize, arg5 as *mut u8, arg6 as *mut u32),
+        44 => sys_sendto(arg1 as usize, arg2 as *const u8, arg3 as usize, arg4 as usize, arg5 as *const u8, arg6 as usize),
+        45 => sys_recvfrom(arg1 as usize, arg2 as *mut u8, arg3 as usize, arg4 as usize, arg5 as *mut u8, arg6 as *mut u32),
         46 => sys_sendmsg_stub(arg1 as usize, arg2 as *mut u8, arg3 as usize),
         47 => sys_recvmsg_stub(arg1 as usize, arg2 as *mut u8, arg3 as usize),
         48 => sys_shutdown_stub(arg1 as usize, arg2 as usize),
